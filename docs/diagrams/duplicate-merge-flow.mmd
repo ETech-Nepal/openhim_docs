@@ -1,0 +1,33 @@
+%% DFD Level 2 — duplicate detection & merge (process 5.0).
+%% Source: admin-mediator/src/services/scanner.js, mergeService.js, lib/scoring.js,
+%% providers/jempiProvider.js, db/reviewRepo.js.
+flowchart TB
+    ADMINU["Admin"]
+    JEMPI["JeMPI"]
+    DS2[("HAPI")]
+    DS3[("admin_review")]
+
+    S1(("5.1 GET /gidsAll"))
+    S2(("5.2 POST /expandedGoldenRecords (SCAN_PAGE_SIZE)"))
+    S3(("5.3 POST /customSearch/golden ($or blocking rule)"))
+    S4(("5.4 scorePair — Fellegi-Sunter from jempi-config m/u; exact for dob/nid/phone; skip blanks + placeholder phone"))
+    S5(("5.5 gate — score!=null AND discriminating AND band!=below"))
+    S6(("5.6 upsertTask — ON CONFLICT keeps DISMISSED/MERGED"))
+    M1(("5.7 GET /admin/review/tasks/:id — scored evidence + HAPI encounter counts"))
+    M2(("5.8 claimOpenTask (conditional)"))
+    M3(("5.9 read survivor+loser Health IDs FIRST"))
+    M4(("5.10 JeMPI /relink each loser interaction -> survivor"))
+    M5(("5.11 HAPI reconcile — move refs, copy foreign identifiers, replaces/replaced-by, loser active:false"))
+    M6(("5.12 resolveTask MERGED / MERGE_PARTIAL / DISMISSED; purge stale OPEN tasks"))
+
+    S1 --> S2 --> S3 --> S4 --> S5 --> S6
+    S1 <--> JEMPI
+    S2 <--> JEMPI
+    S3 <--> JEMPI
+    S6 --> DS3
+    ADMINU --> M1 --> M2 --> M3 --> M4 --> M5 --> M6
+    M2 <--> DS3
+    M3 <--> JEMPI
+    M4 <--> JEMPI
+    M5 <--> DS2
+    M6 --> DS3

@@ -1,0 +1,18 @@
+{
+  "resourceType": "Patient",
+  "name": [
+    { "use": "official", "family": "SHRESTHA", "given": ["KAMANA"] }
+  ],
+  "gender": "female",
+  "birthDate": "2001-06-25",
+  "telecom": [
+    { "system": "phone", "value": "9800000000" }
+  ],
+  "address": [
+    { "city": "Bharatpur" }
+  ],
+  "identifier": [
+    { "system": "http://mohp.gov.np/fhir/NamingSystem/national-id", "value": "" },
+    { "system": "http://mohp.gov.np/fhir/NamingSystem/bima-insurance-number", "value": "771929535" }
+  ]
+}

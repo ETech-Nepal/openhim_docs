@@ -1,0 +1,15 @@
+%% Patient identity lifecycle. Source: DEMO.md, mediator + admin-mediator src.
+stateDiagram-v2
+    [*] --> Registered: first crRegister -> new golden UID, new Health ID
+    Registered --> Registered: re-register same demographics -> same golden UID / Health ID (dedup)
+    Registered --> Updated: PUT Patient (conditional update on nepal-health-id) -> merged demographics + carried-forward MRNs
+    Registered --> UnderReview: admin scan finds a near-miss duplicate (score >= REVIEW_LOW)
+    UnderReview --> Merged: admin "same person" -> JeMPI /relink + HAPI reconcile; losing golden deleted, losing Patient retired (active:false, replaced-by)
+    UnderReview --> Dismissed: admin "not the same person" -> never re-raised
+    Merged --> MergePartial: JeMPI relinked but HAPI reconcile failed -> retryable
+    MergePartial --> Merged: retry (HAPI steps idempotent)
+    Merged --> [*]
+    note right of Merged
+      No split operation exists.
+      A wrong merge is effectively irreversible.
+    end note

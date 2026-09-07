@@ -1,0 +1,20 @@
+%% HID = Nepal Health ID + JeMPI golden UID. This shows both and their 1:1 mapping.
+%% Source: mediator/src/fhir/healthId.js header, providers/jempiProvider.js, DEMO.md.
+flowchart LR
+    subgraph JeMPI
+      G["golden record\nuid = 0x51\nauxId = 61173077335 (= Health ID)"]
+      I1["interaction (hospital A)"]
+      I2["interaction (hospital B)"]
+      G --- I1
+      G --- I2
+    end
+    subgraph HAPI
+      P["Patient/&lt;uuid&gt;\nidentifier[nepal-health-id] = 61173077335\nidentifier[jempi-golden-uid] = 0x51\nmeta.tag[source-facility] = 3130400221"]
+    end
+    IN["Patient write"] --> MAP["map FHIR -> JeMPI demographicData\n+ sourceId.facility (server-derived)\n+ auxId = Health ID"]
+    MAP --> REG["POST /crRegister"]
+    REG -->|"new golden or link"| G
+    REG -->|"409 exists, no UID"| CAND["POST /crCandidates -> golden UID + auxId"]
+    CAND --> G
+    G -. "1:1 maintained by mediator" .- P
+    G -->|"auxId read back on re-registration"| P

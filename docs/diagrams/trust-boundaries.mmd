@@ -1,0 +1,24 @@
+%% Trust boundaries. Source: docker-compose.yml (port binds + per-service comments),
+%% mediator src, SETUP-WINDOWS.md §10g.
+flowchart LR
+    subgraph untrusted["Untrusted"]
+      C["clients / internet"]
+    end
+    subgraph edge["Edge (VPS)"]
+      CADDY["Caddy TLS + ufw (only 22/80/443)"]
+    end
+    subgraph authz["Auth boundary"]
+      HIM["OpenHIM: JWT verify (offline), sub->Client, role/channel check, sets X-OpenHIM-ClientID"]
+    end
+    subgraph internal["Internal Docker network 'openhim' — no host ports"]
+      MEDS["mediators (trust OpenHIM only; no auth of their own)"]
+      HAPI["HAPI (no auth; loopback + network isolation)"]
+      DBS["Postgres / Mongo (no host ports)"]
+    end
+    subgraph external["External, HTTP (WireGuard or public IP)"]
+      JEMPI["JeMPI :50000 (no auth)"]
+    end
+    C --> CADDY --> HIM --> MEDS --> HAPI --> DBS
+    MEDS --> JEMPI
+    PORTAL_NOTE["patient-portal-mediator additionally verifies X-Patient-Token and pins to one golden UID"]
+    MEDS -.-> PORTAL_NOTE

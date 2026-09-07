@@ -1,0 +1,110 @@
+# =============================================================================
+# OpenHIE stack — annotated environment superset
+# Each of the 5 .env files below uses only its own block. Placeholders: <...>.
+# Never commit a filled copy. chmod 600 every real .env.
+# =============================================================================
+
+# -----------------------------------------------------------------------------
+# ROOT  ./.env   (compose variable substitution; VPS only)
+# -----------------------------------------------------------------------------
+# Domain mode (profile: vps):
+DOMAIN=hie.example.org
+KEYCLOAK_PUBLIC_URL=https://keycloak.hie.example.org
+KEYCLOAK_ISSUER=https://keycloak.hie.example.org/realms/openhie
+# Raw-IP test mode (profile: vps-ip) — use instead of the three above:
+# VPS_IP=203.0.113.10
+# KEYCLOAK_PUBLIC_URL=http://203.0.113.10
+# KEYCLOAK_ISSUER=http://203.0.113.10/realms/openhie
+# (KEYCLOAK_PUBLIC_URL and KEYCLOAK_ISSUER must match apart from /realms/openhie)
+
+# -----------------------------------------------------------------------------
+# mediator/.env   (FHIR MPI Orchestrator — urn:mediator:fhir-mpi-orchestrator)
+# -----------------------------------------------------------------------------
+MEDIATOR_PORT=4000
+MEDIATOR_URN=urn:mediator:fhir-mpi-orchestrator
+MEDIATOR_ROUTE_HOST=mediator
+NODE_ENV=production
+OPENHIM_API_URL=https://openhim-core:8080
+OPENHIM_USERNAME=root@openhim.org
+OPENHIM_PASSWORD=<openhim-root-password>
+OPENHIM_TRUST_SELF_SIGNED=true
+OPENHIM_CHANNEL_ROLE=np-fhir-clients
+HAPI_FHIR_BASE_URL=http://fhir:8080/fhir
+HAPI_TIMEOUT_MS=15000
+JEMPI_BASE_URL=http://202.51.71.81:50000/JeMPI   # or http://10.8.0.1:50000/JeMPI via WireGuard
+JEMPI_REGISTER_ROUTE=/crRegister
+JEMPI_FIND_ROUTE=/crFind
+JEMPI_CANDIDATES_ROUTE=/crCandidates
+JEMPI_GOLDEN_GET_ROUTE=/expandedGoldenRecord
+JEMPI_TIMEOUT_MS=10000
+JEMPI_CANDIDATE_THRESHOLD=0.9
+JEMPI_DEFAULT_FACILITY=UNKNOWN
+# Only for the onboard-hospital.sh step-4 fallback (Keycloak refuses sub override):
+# FACILITY_REGISTRY_JSON={"<keycloak-service-account-uuid>":"<nhfr-code>"}
+
+# -----------------------------------------------------------------------------
+# fhir-intake-mediator/.env   (urn:mediator:np-fhir-intake — POST /ingest)
+# -----------------------------------------------------------------------------
+MEDIATOR_PORT=4003
+MEDIATOR_URN=urn:mediator:np-fhir-intake
+MEDIATOR_ROUTE_HOST=fhir-intake-mediator
+NODE_ENV=production
+OPENHIM_API_URL=https://openhim-core:8080
+OPENHIM_USERNAME=root@openhim.org
+OPENHIM_PASSWORD=<openhim-root-password>
+OPENHIM_TRUST_SELF_SIGNED=true
+OPENHIM_CHANNEL_ROLE=np-fhir-clients          # reuse hospital clients; default is np-fhir-intake-clients
+FHIR_ORCHESTRATOR_BASE_URL=http://mediator:4000
+FHIR_ORCHESTRATOR_TIMEOUT_MS=20000
+
+# -----------------------------------------------------------------------------
+# admin-mediator/.env   (urn:mediator:patient-admin-review — /admin/review/*)
+# -----------------------------------------------------------------------------
+MEDIATOR_PORT=4002
+MEDIATOR_URN=urn:mediator:patient-admin-review
+MEDIATOR_ROUTE_HOST=admin-mediator
+NODE_ENV=production
+OPENHIM_API_URL=https://openhim-core:8080
+OPENHIM_USERNAME=root@openhim.org
+OPENHIM_PASSWORD=<openhim-root-password>       # .env.example ships "admin" — OVERWRITE
+OPENHIM_TRUST_SELF_SIGNED=true
+OPENHIM_CHANNEL_ROLE=np-admin-clients
+HAPI_FHIR_BASE_URL=http://fhir:8080/fhir
+HAPI_TIMEOUT_MS=15000
+JEMPI_BASE_URL=http://202.51.71.81:50000/JeMPI   # REQUIRED — its own copy, distinct from mediator/.env
+JEMPI_TIMEOUT_MS=15000
+REVIEW_DB_HOST=hapi-db
+REVIEW_DB_PORT=5432
+REVIEW_DB_USER=admin
+REVIEW_DB_PASSWORD=<hapi-db-password>
+REVIEW_DB_NAME=admin_review
+SCORING_CONFIG_PATH=/config/config-reference-link-dp.json
+REVIEW_LOW_THRESHOLD=0.65
+REVIEW_HIGH_THRESHOLD=0.75
+PLACEHOLDER_PHONES=9800000000,0000000000,9999999999
+EXACT_MATCH_FIELDS=dob,national_id,phone_number
+DISCRIMINATING_FIELDS=dob,national_id,phone_number
+MERGE_REFERENCING_TYPES=Encounter,Observation,DocumentReference,Condition,Procedure
+SCAN_ON_BOOT=false
+SCAN_PAGE_SIZE=50
+
+# -----------------------------------------------------------------------------
+# patient-portal-mediator/.env   (urn:mediator:patient-portal — GET /patient-portal/*)
+# -----------------------------------------------------------------------------
+MEDIATOR_PORT=4001
+MEDIATOR_URN=urn:mediator:patient-portal
+MEDIATOR_ROUTE_HOST=patient-portal-mediator
+NODE_ENV=production
+OPENHIM_API_URL=https://openhim-core:8080
+OPENHIM_USERNAME=root@openhim.org
+OPENHIM_PASSWORD=<openhim-root-password>
+OPENHIM_TRUST_SELF_SIGNED=true
+OPENHIM_PORTAL_CHANNEL_ROLE=patient-portal-clients
+HAPI_FHIR_BASE_URL=http://fhir:8080/fhir
+HAPI_TIMEOUT_MS=15000
+# Production: verify Keycloak RS256 patient tokens via JWKS —
+PORTAL_PATIENT_JWKS_URL=https://keycloak.hie.example.org/realms/openhie/protocol/openid-connect/certs
+PORTAL_PATIENT_TOKEN_ISSUER=https://keycloak.hie.example.org/realms/openhie
+PORTAL_GID_CLAIM=gid
+# Dev fallback (drop the JWKS_URL line and use this instead):
+# PORTAL_PATIENT_SHARED_SECRET=<exact-copy-of-BFF-SESSION_JWT_SECRET>

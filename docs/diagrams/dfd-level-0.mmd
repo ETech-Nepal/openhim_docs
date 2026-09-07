@@ -1,0 +1,21 @@
+%% DFD Level 0 (context). Squared = external entity, (( )) = system, arrows = data flows.
+flowchart LR
+    EMR["Hospital EMR"]
+    CDRS["CDRS dump script"]
+    ADMINU["Data-quality admin"]
+    PATIENT["Patient (via portal BFF)"]
+    KC["Keycloak IdP"]
+    JEMPI["JeMPI MPI (external)"]
+
+    SYS(("OpenHIE Exchange\n(OpenHIM + mediators + HAPI)"))
+
+    EMR -->|"FHIR resource + JWT"| SYS
+    SYS -->|"persisted resource + Health ID + golden UID"| EMR
+    CDRS -->|"raw CDRS encounter row + JWT"| SYS
+    SYS -->|"Bundle result"| CDRS
+    ADMINU -->|"review / merge / dismiss decision"| SYS
+    SYS -->|"duplicate queue + scored evidence"| ADMINU
+    PATIENT -->|"X-Patient-Token"| SYS
+    SYS -->|"aggregate clinical summary (no ids)"| PATIENT
+    KC -->|"RS256 public key / tokens"| SYS
+    SYS <-->|"crRegister / crCandidates / relink / customSearch"| JEMPI

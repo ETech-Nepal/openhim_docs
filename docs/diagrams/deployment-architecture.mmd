@@ -1,0 +1,40 @@
+%% Deployment view — single VPS, one Docker Compose project 'openhim'.
+flowchart TB
+    subgraph host["VPS host (Ubuntu/Debian)"]
+      subgraph net["Docker network: openhim (bridge)"]
+        CADDY["caddy / caddy-ip  :80 :443 (host)"]
+        HIM["openhim-core  :8080 :5000 (host)  127.0.0.1:5001"]
+        CONSOLE["openhim-console  :9000 (host)"]
+        MONGO["mongo-db  (no host port)"]
+        KC["keycloak  127.0.0.1:8083"]
+        HAPI["fhir (HAPI)  127.0.0.1:8081"]
+        HDB["hapi-db Postgres16  (no host port)"]
+        MED["mediator (no host port)"]
+        INTAKE["fhir-intake-mediator (no host port)"]
+        ADMIN["admin-mediator (no host port)"]
+        PORTAL["patient-portal-mediator (no host port)"]
+      end
+      VOLS[("volumes: mongo-data, hapi-db-data,\nkeycloak-data, caddy-data, caddy-config")]
+      WG["wg0 (optional) — WireGuard tunnel"]
+    end
+
+    JEMPI["JeMPI VPS 202.51.71.81  :50000 / :50001"]
+    LE["Let's Encrypt (ACME)"]
+    DNS["DNS: keycloak. openhim. api. console.<DOMAIN>"]
+
+    CADDY --> HIM
+    CADDY --> KC
+    CADDY --> CONSOLE
+    HIM --> MONGO
+    HAPI --> HDB
+    ADMIN --> HDB
+    MED --> HAPI
+    ADMIN --> HAPI
+    PORTAL --> HAPI
+    INTAKE --> MED
+    MED --> WG --> JEMPI
+    MED -. "or public IP" .-> JEMPI
+    CADDY -. ACME .-> LE
+    DNS -. "A records" .-> CADDY
+    HIM -. mounts .-> VOLS
+    KC -. mounts .-> VOLS

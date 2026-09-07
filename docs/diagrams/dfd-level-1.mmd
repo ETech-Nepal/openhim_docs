@@ -1,0 +1,44 @@
+%% DFD Level 1 — major processes and data stores.
+flowchart TB
+    EMR["Hospital EMR"]
+    CDRS["CDRS dump script"]
+    ADMINU["Admin"]
+    PATIENT["Patient portal BFF"]
+    KC["Keycloak"]
+    JEMPI["JeMPI"]
+
+    P1(("1.0 Authenticate & route (OpenHIM Core)"))
+    P2(("2.0 Convert intake (fhir-intake-mediator)"))
+    P3(("3.0 Resolve identity & persist (mediator)"))
+    P4(("4.0 Pass-through resource (mediator)"))
+    P5(("5.0 Duplicate review & merge (admin-mediator)"))
+    P6(("6.0 Patient summary (patient-portal-mediator)"))
+
+    DS1[("D1 OpenHIM Mongo — clients/channels/transactions")]
+    DS2[("D2 HAPI Postgres — FHIR resources")]
+    DS3[("D3 admin_review Postgres — review_tasks")]
+    DS4[("D4 JeMPI Dgraph — golden records/interactions")]
+
+    EMR -->|"JWT + FHIR"| P1
+    CDRS -->|"JWT + raw row"| P1
+    ADMINU -->|"JWT/Basic + decision"| P1
+    PATIENT -->|"Basic + X-Patient-Token"| P1
+    KC -->|"realm public key"| P1
+    P1 -->|"transaction + orchestrations"| DS1
+    P1 -->|"raw row + X-OpenHIM-ClientID"| P2
+    P1 -->|"Patient write"| P3
+    P1 -->|"other resource / GET"| P4
+    P1 -->|"review request"| P5
+    P1 -->|"summary request"| P6
+    P2 -->|"GET Organization?identifier=nhfr|.."| P4
+    P2 -->|"Patient+Encounter Bundle"| P3
+    P3 <-->|"crRegister / crCandidates"| DS4
+    P3 -->|"conditional PUT Patient / Bundle"| DS2
+    P4 -->|"POST/GET FHIR"| DS2
+    P5 <-->|"gidsAll / customSearch / expandedGolden / relink"| DS4
+    P5 -->|"reconcile: move refs, retire loser"| DS2
+    P5 <-->|"upsert / claim / resolve task"| DS3
+    P5 -->|"queue + evidence"| ADMINU
+    P6 -->|"GET Patient?identifier=jempi-golden-uid|.. + fan-out"| DS2
+    P6 -->|"summary (no ids)"| PATIENT
+    P3 -->|"result"| EMR
