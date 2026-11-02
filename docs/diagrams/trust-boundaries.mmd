@@ -1,24 +1,28 @@
-%% Trust boundaries. Source: docker-compose.yml (port binds + per-service comments),
-%% mediator src, SETUP-WINDOWS.md §10g.
+%% Trust boundaries
 flowchart LR
-    subgraph untrusted["Untrusted"]
-      C["clients / internet"]
+    subgraph Internet["Public network"]
+      C[Hospital / lab / portal BFF]
     end
-    subgraph edge["Edge (VPS)"]
-      CADDY["Caddy TLS + ufw (only 22/80/443)"]
+    subgraph Edge["Edge: host firewall + Caddy (443)"]
+      CAD[Caddy TLS]
     end
-    subgraph authz["Auth boundary"]
-      HIM["OpenHIM: JWT verify (offline), sub->Client, role/channel check, sets X-OpenHIM-ClientID"]
+    subgraph Auth["Authentication boundary"]
+      HIM["OpenHIM Core<br/>token + DPoP proof + channel role"]
     end
-    subgraph internal["Internal Docker network 'openhim' — no host ports"]
-      MEDS["mediators (trust OpenHIM only; no auth of their own)"]
-      HAPI["HAPI (no auth; loopback + network isolation)"]
-      DBS["Postgres / Mongo (no host ports)"]
+    subgraph Internal["Docker network (no published ports except loopback)"]
+      IDM[Identity mediator]
+      TRM[Transform mediator]
+      HAPI["HAPI + plugin<br/>re-verifies token, scopes, facility"]
+      DB[(PostgreSQL, MongoDB)]
+      KC[Keycloak]
     end
-    subgraph external["External, HTTP (WireGuard or public IP)"]
-      JEMPI["JeMPI :50000 (no auth)"]
+    subgraph MPI["JeMPI (own Swarm stack)"]
+      J[(JeMPI API :50000)]
     end
-    C --> CADDY --> HIM --> MEDS --> HAPI --> DBS
-    MEDS --> JEMPI
-    PORTAL_NOTE["patient-portal-mediator additionally verifies X-Patient-Token and pins to one golden UID"]
-    MEDS -.-> PORTAL_NOTE
+    C -->|HTTPS| CAD --> HIM
+    C -->|token| CAD --> KC
+    HIM --> IDM & TRM & HAPI
+    TRM --> IDM
+    IDM --> HAPI
+    IDM & HAPI --> DB
+    IDM -->|WireGuard tunnel, or host.docker.internal when co-located| J

@@ -1,6 +1,12 @@
-%% The only application-owned relational schema in this repo: admin_review.review_tasks.
-%% Source: admin-mediator/src/db/pool.js SCHEMA. HAPI's ~150 tables are managed by HAPI.
+%% Application-owned schema in the identity database. HAPI's tables are managed by HAPI.
 erDiagram
+    health_ids {
+        text health_id PK "two letters, six digits, Damm check digit"
+        text golden_uid UK "JeMPI golden UID (logical ref, cross-store)"
+        text status "reserved | active | retired"
+        text replaced_by FK "survivor's Health ID after a merge"
+        timestamptz created_at
+    }
     review_tasks {
         uuid id PK
         text pair_key UK "canonical sorted goldenA|goldenB"
@@ -11,10 +17,9 @@ erDiagram
         text status "OPEN | MERGED | DISMISSED | MERGE_PARTIAL"
         jsonb detail "scored field breakdown + demographic snapshots a/b"
         jsonb resolution "survivor/loser, error, timestamp"
-        text resolved_by "X-Admin-User forwarded by the BFF"
+        text resolved_by "X-Admin-User, required"
         timestamptz resolved_at
         timestamptz created_at
         timestamptz updated_at
     }
-    %% Indexes: (status, score DESC); (golden_a, golden_b)
-    %% golden_a / golden_b reference JeMPI golden records in Dgraph — no FK.
+    health_ids |o--o| health_ids : "replaced_by"

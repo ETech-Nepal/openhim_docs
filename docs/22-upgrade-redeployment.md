@@ -1,164 +1,66 @@
-# 22 — Upgrade / Redeployment
+# 22. Upgrade and Redeployment
 
-Two kinds of change: **application code** (this repo's mediators + config) and
-**base images** (OpenHIM / HAPI / Keycloak / Postgres / Mongo / Caddi, all
-pinned as `latest` except Keycloak `26.7.2` and Postgres `16` / Mongo `4.0`).
+## Upgrade and Rollback
 
----
+### Upgrading the Platform Images
 
-## 1. Pre-deployment
+The three platform images (`openhie-hapi`, `openhie-identity-mediator`, `fhir-transform-mediator`) are published by the `Publish mediator images` workflow in the `openhie` repository, tagged with the commit SHA. `.env` selects the tag with `OPENHIE_IMAGE_TAG`.
 
-```bash
-cd /opt/openhie
-git status                                  # working tree clean?
-docs/21 §3 backup block                      # FULL backup first — always
-git fetch && git log --oneline HEAD..@{u}    # what's incoming
-```
-
-Note the current commit for rollback: `git rev-parse HEAD > /opt/openhie/.last-deploy`.
-
-Maintenance window: the stack has no read replica, so writes fail during the
-mediator restart (seconds). For a clean pause, `docker compose stop mediator
-fhir-intake-mediator` before pulling.
-
----
-
-## 2. Application code update (mediators / compose / config)
+1. Take a full backup ("Backup and Restore").
+2. Record the current tag: `grep '^OPENHIE_IMAGE_TAG' .env > .last-deploy`.
+3. Set `OPENHIE_IMAGE_TAG` to the new commit SHA.
+4. Compare the new `env/*.env.example` files with the current `env/*.env` and add any new variables.
+5. Apply:
 
 ```bash
-cd /opt/openhie
-docker compose stop mediator fhir-intake-mediator admin-mediator patient-portal-mediator
-git pull --ff-only
-
-# review changes that need operator action:
-git diff --stat HEAD@{1} HEAD -- '*/.env.example' docker-compose.yml jempi-config/
-
-# if any *.env.example gained a variable, add it to the matching *.env by hand
-# (compare: diff <(sed 's/=.*//' mediator/.env.example | sort) <(sed 's/=.*//' mediator/.env | sort))
-
-docker compose up -d --build \
-  mediator fhir-intake-mediator admin-mediator patient-portal-mediator
-docker compose logs -f --tail 50 mediator     # "Mediator listening on :4000", channel upserted
+docker compose pull
+docker compose up -d
+./scripts/apply-realm-config.sh
+./scripts/apply-hapi-channels.sh
 ```
 
-The containers re-run `npm install` on start, so a `package.json` change is
-picked up; `--build` also rebuilds the image layer.
+6. Run the verification in "Verification".
 
-### If `docker-compose.yml` changed
+### Upgrading from the Earlier Release
 
-`docker compose up -d` (no service list) reconciles every service. If
-`openhim-core`'s `authentication_*` env or the entrypoint changed, add
-`--force-recreate openhim-core`.
+A stack that runs the earlier release has the services `mediator`, `fhir-intake-mediator` and `admin-mediator`, Keycloak in development mode with its data in the `keycloak-data` volume, the review queue in database `admin_review`, and hospitals with OpenHIM role `np-fhir-clients`. The route `/ingest` no longer exists; CDRS rows go to `/transform/cdrs`. The single-stack README gives each command; the order is:
 
-### If `jempi-config/config-reference-link-dp.json` changed
-
-- `admin-mediator` reads it at boot → `docker compose restart admin-mediator`.
-- The **JeMPI host** also needs the new file applied — see
-  [11 §8](11-mpi-jempi.md) (includes a possible Dgraph schema regen).
-
----
-
-## 3. Base image upgrade
+1. Before pulling the new files: back up all databases and the `keycloak-data` volume, export the `openhie` realm, and stop the three old mediators and Keycloak.
+2. Pull the new files. Add the required values to `.env`; create `env/identity-mediator.env` and `env/transform-mediator.env`; delete the three old mediator environment files. Set the PostgreSQL superuser password to `HAPI_DB_PASSWORD`.
+3. Run `hapi-db/init/10-roles.sh` once. It creates the roles and databases `keycloak` and `identity` and renames `admin_review` to `identity`.
+4. Start Keycloak on PostgreSQL with the exported realm, which carries the hospital clients and their keys, then run `apply-realm-config.sh`.
+5. Follow "Step 5: First OpenHIM Login and Mediator User" steps 4 to 6, "Step 8: Platform Clients and HAPI Channels" and "Step 9: Start the Mediators".
+6. In the OpenHIM Console, delete the old channels `NP FHIR Orchestrator` and `NP FHIR Intake` and the old mediators. Left in place, the old `/fhir` channel would still match requests.
+7. Run `onboard-client.sh <NHFR_CODE> "<name>" hospital` for every existing hospital. This moves it to role `hospital` and adds its scopes; its registered key is kept.
+8. Load the Health IDs already in HAPI into the register, then move MRNs stored on the shared `hospital-mrn` system to each hospital's own system (a dry run first, then `--apply`):
 
 ```bash
-docker compose pull                 # pulls newer :latest / same pinned tags
-docker compose up -d                # recreates changed images
-docker compose --profile vps up -d  # include Caddy on a VPS
+docker compose exec identity-mediator node dist/scripts/backfill-health-ids.js
+docker compose exec identity-mediator node dist/scripts/migrate-mrn-systems.js
+docker compose exec identity-mediator node dist/scripts/migrate-mrn-systems.js --apply
 ```
 
-| Image | Upgrade risk |
-|---|---|
-| `hapiproject/hapi:latest` | HAPI runs its own schema migration on boot on the `hapi` DB — **irreversible**; a failed migration can leave the DB half-migrated. Backup `hapi.dump` first; test on a copy if possible. |
-| `postgres:16-alpine` | Same major (16) → safe. A **major** bump (17+) needs `pg_dump`/restore, not an in-place volume. |
-| `mongo:4.0` | Pinned. Bumping Mongo majors needs the documented `mongodump`/`mongorestore` upgrade path. |
-| `quay.io/keycloak/keycloak:26.7.2` | Pinned. A version bump on `start-dev`/H2 is fragile — do a realm export first (`docs/21 §3d`). |
-| `jembi/openhim-core:latest` | Config-schema drift possible; verify `authentication_jwt_*` still parse (plain strings). |
-| `caddy:2-alpine` | Low risk; `caddy validate` after. |
+9. Run the verification in "Verification", then remove the `keycloak-data` volume.
 
-**Recommended:** pin every image to a digest / explicit version before
-production and upgrade deliberately.
+> Important: Hospital adapters must be updated to the current `FHIR_mediator` version, which posts to `/transform/cdrs` and `/fhir` (an older version posts to `/ingest` and receives `404`); set `OPENHIM_URL` in the adapter's `.env` to the public OpenHIM address. The administration portal BFF authenticates with the `admin-portal` key (private-key JWT and DPoP): set `OPENHIM_PUBLIC_BASE_URL`, `KEYCLOAK_TOKEN_URL` and `KEYCLOAK_ISSUER` in its `.env` and mount the key. OpenHIM no longer accepts Basic authentication.
 
----
+### Base Image Upgrades
 
-## 4. Database migrations
+**Base image upgrade risks**
 
-- **HAPI:** automatic on boot (Hibernate; Flyway disabled). Nothing to run.
-  A version upgrade *is* the migration — see §3.
-- **`admin_review`:** `CREATE TABLE IF NOT EXISTS` + `CREATE INDEX IF NOT
-  EXISTS` on every boot (`admin-mediator/src/db/pool.js`). New columns/indexes
-  added to `SCHEMA` there apply automatically; **column drops/renames are not
-  handled** — do those by hand with `psql` and update `SCHEMA` to match.
-- **OpenHIM Mongo:** schemaless; OpenHIM handles its own.
-- **JeMPI Dgraph:** the `dob` index change in `jempi-config/` needs a schema
-  regen on the JeMPI host ([11 §8](11-mpi-jempi.md)).
+| Image | Risk |
+| --- | --- |
+| `hapiproject/hapi` (base of `openhie-hapi`, pinned to `v8.12.0-1`) | HAPI migrates its schema at start-up; the migration is irreversible. Back up `hapi` first and test on a copy. The access-rules module is built against the HAPI version: change `hapi.version` in `hapi-interceptors/pom.xml` and rerun its integration tests (`it/run.sh`) before publishing a new image. |
+| `postgres:16-alpine` | Same major version is safe; a major upgrade needs dump and restore |
+| `mongo:4.0` | Major upgrades need the documented dump and restore path |
+| `quay.io/keycloak/keycloak:26.7.2` | Export the realm first |
+| `ghcr.io/etech-nepal/openhim-core:master`, `openhim-console:master` | Unpinned tags; pin to a digest for production and confirm the `authentication_jwt_*` settings after an update |
+| `node:24.22.1-alpine` (base of the mediator images) | Stay on Node.js 24 LTS 24.22.1 or later (security advisory NCSC-1146-115-05); `engines.node` in each `package.json` enforces it |
+| `caddy:2-alpine` | Low risk; run `caddy validate` afterwards |
 
----
+### Rollback
 
-## 5. Frontend
-
-The bundled frontend is the OpenHIM **Console** (`organsushi/medisha-him:latest`)
-— upgraded via `docker compose pull openhim-console && docker compose up -d
-openhim-console`. In `vps` mode re-assert the `OPENHIM_CONSOLE_*` env
-([17 §6](17-nginx-domain-ssl.md)). The admin duplicate-review UI is a separate
-project (`../../admin_portal`, not in this repo) with its own deploy.
-
----
-
-## 6. Post-deployment smoke tests
-
-```bash
-# a. everything up
-docker compose ps          # add --profile vps
-
-# b. mediators registered
-#    OpenHIM Console → Mediators: 4 green ; Channels: 4 present
-
-# c. auth chain
-TOKEN=$(./keycloak/get-jwt-client-token.sh <nhfr>)   # non-empty
-
-# d. write path (synthetic)
-curl -k -sS -X POST https://localhost:5000/fhir/Patient \
-  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/fhir+json' \
-  -d '{"resourceType":"Patient","name":[{"family":"DEMO","given":["UPGRADE"]}],
-       "gender":"unknown","birthDate":"1990-01-01"}' | jq '{id,identifier}'
-#    → 201/200 with nepal-health-id + jempi-golden-uid
-
-# e. dedup still works: re-POST the same body → same id
-
-# f. read path
-curl -k -sS "https://localhost:5000/fhir/Patient/<id-from-d>" \
-  -H "Authorization: Bearer $TOKEN" | jq '.id'
-
-# g. intake path
-curl -k -sS -X POST https://localhost:5000/ingest \
-  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
-  -d '{"hospital_patient_number":"UP-1","encounter_number":"UP-SMOKE-1",
-       "first_name":"UP","last_name":"TEST","sex":"other",
-       "department_type":"C","department_id":"1","department_name":"Test",
-       "visit_date_ad_time":"2026-01-01 00:00:00.000"}'   # → 201; replay → no dup
-
-# h. admin queue reachable
-curl -sS -u admin-portal:<pw> "https://localhost:5000/admin/review/tasks?status=OPEN" | jq '.counts'
-
-# i. unit tests (intake mediator, no network)
-docker exec fhir-intake-mediator npm test
-```
-
-Also run the OpenHIM Console **Transactions** check on (d): orchestrations
-`JeMPI register` → `HAPI read` → `PUT HAPI Patient`.
-
----
-
-## 7. Rollback
-
-If any smoke test fails, see [23 — Rollback & disaster recovery](23-rollback-disaster-recovery.md).
-Quick form for a code-only deploy:
-
-```bash
-docker compose stop mediator fhir-intake-mediator admin-mediator patient-portal-mediator
-git checkout "$(cat /opt/openhie/.last-deploy)"
-docker compose up -d --build mediator fhir-intake-mediator admin-mediator patient-portal-mediator
-```
-
-DB changes (HAPI migration, dropped `admin_review` column) do **not** roll back
-with the code — restore from the pre-deploy backup ([21 §4](21-backup-restore.md)).
+1. Stop the mediators: `docker compose stop identity-mediator transform-mediator`.
+2. Restore the previous `OPENHIE_IMAGE_TAG` in `.env` from `.last-deploy`.
+3. `docker compose up -d`, then run the verification in "Verification".
+4. If the failed upgrade changed a database (for example a HAPI schema migration), restore that database from the pre-upgrade backup ("Backup and Restore"). Database changes do not roll back with the images.

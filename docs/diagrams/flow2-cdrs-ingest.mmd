@@ -1,0 +1,25 @@
+sequenceDiagram
+  participant A as Hospital adapter
+  participant H as OpenHIM
+  participant T as Transform mediator
+  participant I as Identity mediator
+  participant J as JeMPI
+  participant F as HAPI (NP Core 1.0.0 + access rules)
+  A->>H: POST /transform/cdrs (up to 100 CDRS rows)
+  H->>T: rows + client token (forwarded)
+  T->>T: verify token, caller NHFR = token client
+  loop each row (five at a time)
+    T->>T: validate row, map to Patient + Encounter,<br/>validate against NP Core
+    T->>I: POST /fhir/Patient (client token)
+    I->>I: reserve Health ID candidate in health_ids
+    I->>J: POST /crRegister (auxId = candidate)
+    J-->>I: golden UID (existing person keeps its Health ID)
+    I->>F: PUT Patient/<id> If-Match, or create If-None-Exist<br/>(MRN on hospital-mrn/<NHFR>)
+    F-->>I: Patient
+    I-->>T: 201 / 200 Patient
+    T->>F: POST transaction: Encounter ifNoneExist on<br/>NHFR-scoped encounter number (client token)
+    F->>F: check scope, stamp facility, validate (422 on violation)
+    F-->>T: transaction-response
+  end
+  T-->>H: 200 {correlationId, results: one per row}
+  H-->>A: 200

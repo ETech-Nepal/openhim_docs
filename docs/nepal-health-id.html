@@ -1,260 +1,748 @@
-<html>
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" lang xml:lang>
 <head>
-<meta charset="utf-8">
-<title>The Nepal Health ID</title>
-<style>
-body { font-family: "Liberation Serif", Georgia, serif; font-size: 11.5pt; line-height: 1.5; margin: 2.2cm; color: #111; }
-h1 { font-family: "Liberation Sans", Arial, sans-serif; font-size: 21pt; margin-bottom: 0.1cm; }
-h2 { font-family: "Liberation Sans", Arial, sans-serif; font-size: 14pt; margin-top: 0.9cm; margin-bottom: 0.2cm; border-bottom: 1px solid #999; padding-bottom: 2pt; }
-h3 { font-family: "Liberation Sans", Arial, sans-serif; font-size: 11.5pt; margin-top: 0.5cm; margin-bottom: 0.1cm; }
-p.sub { font-family: "Liberation Sans", Arial, sans-serif; font-size: 10pt; color: #555; margin-top: 0; }
-table { border-collapse: collapse; width: 100%; margin: 0.4cm 0; font-size: 10.5pt; }
-th, td { border: 1px solid #aaa; padding: 5pt 7pt; text-align: left; vertical-align: top; }
-th { background: #eee; font-family: "Liberation Sans", Arial, sans-serif; font-size: 10pt; }
-ul { margin-top: 0.15cm; }
-li { margin-bottom: 0.12cm; }
-.note { background: #f4f4f4; border-left: 3px solid #777; padding: 8pt 12pt; margin: 0.4cm 0; }
-.big { font-family: "Liberation Sans", Arial, sans-serif; font-size: 13pt; text-align: center; letter-spacing: 1pt; margin: 0.4cm 0; }
+  <meta charset="utf-8" />
+  <meta name="generator" content="pandoc" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=yes" />
+  <title>Nepal Health ID</title>
+  <style>
+code{white-space: pre-wrap;}
+span.smallcaps{font-variant: small-caps;}
+div.columns{display: flex; gap: min(4vw, 1.5em);}
+div.column{flex: auto; overflow-x: auto;}
+div.hanging-indent{margin-left: 1.5em; text-indent: -1.5em;}
+
+ul.task-list[class]{list-style: none;}
+ul.task-list li input[type="checkbox"] {
+font-size: inherit;
+width: 0.8em;
+margin: 0 0.8em 0.2em -1.6em;
+vertical-align: middle;
+}
+.display.math{display: block; text-align: center; margin: 0.5rem auto;}
+</style>
+  <style type="text/css">body{font-family:Arial,sans-serif;font-size:10.5pt;max-width:none;margin:0 1.2cm;line-height:1.4}
+table{border-collapse:collapse;width:100%;font-size:9pt;margin:6pt 0}th,td{border:1px solid #999;padding:3pt 5pt;vertical-align:top}th{background:#eee}
+code{font-size:9pt;background:#f4f4f4}pre{background:#f4f4f4;padding:6pt;white-space:pre-wrap;font-size:8.5pt}img{max-width:100%}h1{font-size:18pt}h2{font-size:14pt;border-bottom:1px solid #999}
 </style>
 </head>
 <body>
-
-<h1>The Nepal Health ID</h1>
-<p class="sub">How it is generated, why it is random, how patients are uniquely identified,<br>
-and whether the number space is large enough for Nepal.</p>
-<p class="sub">Prepared 23 July 2026 &middot; OpenHIE Nepal implementation</p>
-
-<h2>1. What the Health ID is</h2>
-
-<p>The Health ID is an eleven-digit number issued to a person the first time they are
-registered anywhere in the national health information exchange. It stays with them for
-life. It is the number a patient recites at a hospital counter, the number printed on a
-card, and the number that ties together records created at different facilities years
-apart.</p>
-
-<p>It is important to be precise about what the Health ID is <em>not</em>. It is not the
-system's internal notion of identity. Deciding whether two registrations describe the
-same human being is done by a separate component, the master patient index, which
-compares names, dates of birth, phone numbers and other demographics and maintains its
-own internal reference for each distinct person. The Health ID is the readable label
-placed on top of that decision, mapped one-to-one onto it.</p>
-
-<p>This separation matters. The matching logic can be tuned, corrected, and re-run over
-time; duplicate people can be merged. Through all of that, the number the patient carries
-in their wallet does not have to change.</p>
-
-<h2>2. How a Health ID is generated</h2>
-
-<p>Generation is deliberately simple. The system draws ten random digits, with the first
-digit constrained to be between one and nine so that no Health ID ever has a leading zero
-and every Health ID is exactly the same length. It then computes a single check digit from
-those ten digits and appends it. The result is an eleven-digit number.</p>
-
-<div class="big">4835296209&nbsp;&nbsp;|&nbsp;&nbsp;3</div>
-<p class="sub" style="text-align:center">ten random digits &nbsp;&nbsp;&nbsp; one check digit</p>
-
-<p>There is no counter, no date component, no district or facility prefix, no encoding of
-sex or birth year. Two people registered at the same hospital on the same morning receive
-numbers with no visible relationship to each other.</p>
-
-<h2>3. Why the number is random</h2>
-
-<p>Randomness is a design choice with several distinct justifications.</p>
-
-<h3>It discloses nothing</h3>
-<p>A number that encodes birth date, district, or sex leaks that information every time it
-is shown. Health IDs get written on referral slips, read over the telephone, typed into
-insurance systems and pharmacy software, and photographed. An opaque number can travel
-through all of those channels without carrying personal data with it.</p>
-
-<h3>It cannot be enumerated or inferred</h3>
-<p>A sequential number tells an observer how many people have been registered, and lets
-anyone holding one valid number guess the neighbouring ones. It also makes a patient's
-approximate registration date guessable from their number alone. Random assignment removes
-all of these inferences.</p>
-
-<h3>It requires no central allocator</h3>
-<p>A sequential scheme needs a single authority handing out the next number, which becomes
-both a bottleneck and a single point of failure, and which behaves badly when registration
-points are briefly offline or when several facilities register patients simultaneously. A
-random draw needs no coordination at all: any node can mint a candidate independently.</p>
-
-<h3>It does not embed facts that change</h3>
-<p>Districts get redrawn, facilities close and merge, administrative codes are revised. Any
-of those changes would make a structured identifier either wrong or frozen in a state that
-no longer reflects reality. An opaque number is immune to this, because it never claimed to
-mean anything in the first place.</p>
-
-<h2>4. How a patient is uniquely identified</h2>
-
-<p>Uniqueness has two directions, and they are separate problems with separate solutions.</p>
-
-<h3>Direction one: no two people may share a Health ID</h3>
-
-<p>This is guaranteed structurally rather than statistically. Three layers apply, in order:</p>
-
-<ul>
-<li><strong>The random draw</strong> makes a collision unlikely to begin with, because the
-number space is very much larger than the population (see section 6).</li>
-<li><strong>A uniqueness check</strong> runs before the number is issued. The system asks
-the clinical repository directly whether a record already exists under the candidate
-number, and draws again if one does. This is a direct lookup by identifier, not a search
-query, which matters because a direct lookup is immediately consistent while a search index
-may lag behind recent writes by a moment.</li>
-<li><strong>The clinical repository itself enforces it.</strong> The Health ID is used as
-the record's own primary key in the repository. A shared Health ID is therefore not merely
-unlikely, it is not representable: the storage layer cannot hold two distinct records under
-one key.</li>
-</ul>
-
-<p>The first two layers exist so that a collision never gets as far as the third one, where
-it would manifest as one record overwriting another rather than as an error.</p>
-
-<h3>Direction two: no one person may end up with two Health IDs</h3>
-
-<p>This is the harder and more common failure in practice, and it is not solved by the
-number at all. It is solved by the master patient index.</p>
-
-<p>When a person is registered, the system does not immediately mint a number. It first
-submits the demographics to the matching engine. If that engine recognises the person from
-a previous registration — the same person registering at a different hospital, or the same
-hospital years later, or a patient who has forgotten they were ever registered — it returns
-the Health ID that was issued the first time. Any freshly drawn candidate number is then
-discarded, unused.</p>
-
-<p>A new Health ID is only ever consumed when the matching engine confirms that this is a
-person it has not seen before. The number is therefore a consequence of the identity
-decision, never the mechanism for making it.</p>
-
-<div class="note">
-<strong>The practical consequence:</strong> a patient who arrives without their card and
-cannot remember their number is still recognised from their name, date of birth and other
-demographics, and is given back the number they already had. The Health ID is a convenience
-for lookup, not a prerequisite for being identified.
-</div>
-
-<h2>5. The check digit and the Damm algorithm</h2>
-
-<h3>What problem the check digit solves</h3>
-
-<p>The dangerous error in a health information exchange is not a lost record. It is a
-<em>wrongly attributed</em> record: a clerk mistypes one digit of a Health ID, that number
-happens to belong to a different living patient, and a laboratory result or a diagnosis is
-filed against the wrong person. Nothing in the system looks broken, because the number is
-perfectly valid — it simply belongs to someone else.</p>
-
-<p>A check digit prevents this. The eleventh digit is not free information; it is
-mathematically determined by the other ten. If any digit is keyed incorrectly, the
-arithmetic no longer agrees and the number can be rejected instantly, at the counter, on
-the spot, without any database lookup, before it touches a single patient record.</p>
-
-<h3>Why Damm rather than the more common Luhn</h3>
-
-<p>The Luhn formula, familiar from credit cards, is the usual default. It catches every
-single-digit error and most transpositions of adjacent digits, but it has two well-known
-blind spots, and both of them are exactly the mistakes human beings make when reading a
-number aloud or copying it by hand.</p>
-
+<header id="title-block-header">
+<h1 class="title">Nepal Health ID</h1>
+</header>
+<h1 id="nepal-health-id-generation-and-identity-resolution">Nepal Health
+ID: Generation and Identity Resolution</h1>
+<h2 id="introduction">Introduction</h2>
+<h3 id="purpose">Purpose</h3>
+<p>This specification defines the Nepal Health ID used by the Patient
+Record System (PRS): its format, check-digit algorithm, generation and
+validation, its relationship to the Master Patient Index (MPI) golden
+record, the matching rules that decide whether two submissions are the
+same person, and the effect of a duplicate merge. It addresses the ToR
+milestone “Health ID Algorithm and Matching Rules Design”, whose
+acceptance criterion is a Health ID design specification.</p>
+<h3 id="basis">Basis</h3>
+<p>The specification describes the behaviour of the identity mediator
+after the restructure of October 2026. The algorithm is implemented in
+<code>services/identity-mediator/src/patient/healthId.ts</code>, the
+Health ID register in
+<code>services/identity-mediator/src/db/healthIds.ts</code>, and
+identity resolution in
+<code>services/identity-mediator/src/patient/register.ts</code>
+(repository <code>openhie</code>; release commit to be confirmed).
+Earlier documents in <code>openhim_docs</code> describe a superseded
+10-digit format and older identifier systems; this specification
+supersedes them.</p>
+<h2 id="identifiers">Identifiers</h2>
+<p>Every registered person carries two platform identifiers, kept
+one-to-one.</p>
+<p><strong>Platform patient identifiers</strong></p>
 <table>
-<tr><th style="width:52%">Error a clerk actually makes</th><th style="width:24%">Luhn</th><th style="width:24%">Damm</th></tr>
-<tr><td>Any single digit typed wrong</td><td>Caught</td><td>Caught</td></tr>
-<tr><td>Two adjacent digits swapped, e.g. 21 becomes 12</td><td>Caught</td><td>Caught</td></tr>
-<tr><td>The specific swap of 0 and 9, e.g. 09 becomes 90</td><td><strong>Missed</strong></td><td>Caught</td></tr>
-<tr><td>Twin error &mdash; a repeated pair misheard, e.g. 22 becomes 55</td><td><strong>Missed</strong></td><td>Caught</td></tr>
+<colgroup>
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+<col style="width: 25%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Identifier</th>
+<th>FHIR system</th>
+<th>Created by</th>
+<th>Role</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Nepal Health ID</td>
+<td><code>http://fhir.digitalhealth.gov.np/core/NamingSystem/nepal-health-id</code></td>
+<td>Identity mediator (<code>health_ids</code> register)</td>
+<td>Human-facing lifetime number; key for the Patient in HAPI</td>
+</tr>
+<tr class="even">
+<td>JeMPI golden UID</td>
+<td><code>http://mohp.gov.np/fhir/NamingSystem/jempi-golden-uid</code></td>
+<td>JeMPI (<code>/crRegister</code> response)</td>
+<td>Machine-side identity key, for example <code>0x218</code></td>
+</tr>
+</tbody>
 </table>
-
-<p>The Damm algorithm, published in 2004, catches all four. It does so using a single
-ten-by-ten table with a particular mathematical property: every digit is fed through the
-table in sequence, and a correct number always ends the process at zero.</p>
-
-<p>Beyond error coverage, Damm has two properties that matter for a system that will be
-reimplemented many times over its lifetime — in registration desk software, in a mobile
-application, in an insurance system, in a printed form validator.</p>
-
-<ul>
-<li><strong>Position does not matter.</strong> Luhn treats digits differently depending on
-whether they sit in an odd or even position, which is a persistent source of off-by-one
-bugs when the number length changes or a prefix is added. Damm treats every digit
-identically.</li>
-<li><strong>Generating and checking are the same operation.</strong> Under Damm, computing
-the check digit and verifying a complete number are the identical procedure. Two
-independent implementations cannot quietly disagree with each other, because there is only
-one thing to implement.</li>
-</ul>
-
-<h3>What the check digit does and does not do</h3>
-
-<p>It is worth stating plainly: the check digit does not prevent collisions between
-patients. Uniqueness is provided by the mechanisms in section 4. What the check digit
-prevents is a <em>typing error silently landing on another patient's valid number</em> —
-which is the same harm arriving by a different route, and in day-to-day operation the more
-likely one.</p>
-
-<h2>6. How many Health IDs exist, and is that enough for Nepal</h2>
-
-<h3>The capacity</h3>
-
-<p>The Damm algorithm does not itself create capacity. It consumes one digit position in
-exchange for error detection. The capacity comes from the ten random digits underneath it,
-and because the check digit is fully determined by those ten, each distinct base
-corresponds to exactly one valid Health ID.</p>
-
+<p>The identity mediator is the only issuer of Health IDs. It keeps
+every ID it has issued in its <code>health_ids</code> table, and JeMPI
+stores the ID as the golden record’s <code>auxId</code>, so that it is
+returned when the same person is registered again. The one-to-one
+mapping is a database constraint: <code>health_id</code> is the primary
+key and <code>golden_uid</code> is unique. Every Patient write in the
+platform goes through the identity mediator; HAPI FHIR refuses Patient
+writes from any other client, so JeMPI, the register and HAPI cannot
+drift apart. Client-supplied values for either identifier are discarded.
+A Health ID sent by a client is checked: it must be one the register
+issued (<code>422</code> otherwise), it must belong to the person JeMPI
+matches (<code>409</code> otherwise), and a retired one is refused with
+<code>409</code> naming its replacement.</p>
+<p><strong>FHIR representation of the Health ID</strong></p>
 <table>
-<tr><th style="width:60%">Quantity</th><th style="width:40%">Value</th></tr>
-<tr><td>Random base digits</td><td>10</td></tr>
-<tr><td>First digit constrained to 1&ndash;9 (no leading zero)</td><td>9 possibilities</td></tr>
-<tr><td>Remaining nine digits, 0&ndash;9 each</td><td>1,000,000,000 possibilities</td></tr>
-<tr><td><strong>Total valid Health IDs</strong></td><td><strong>9,000,000,000</strong></td></tr>
-<tr><td>Eleven-digit strings that are <em>not</em> valid</td><td>about 99 billion (rejected by the check digit)</td></tr>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Element</th>
+<th>Value</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>use</code></td>
+<td><code>official</code></td>
+</tr>
+<tr class="even">
+<td><code>type.coding</code></td>
+<td><code>http://fhir.digitalhealth.gov.np/core/CodeSystem/np-core-identifier-type</code>,
+code <code>health-id</code>, display <code>Nepal Health ID</code></td>
+</tr>
+<tr class="odd">
+<td><code>system</code></td>
+<td><code>http://fhir.digitalhealth.gov.np/core/NamingSystem/nepal-health-id</code></td>
+</tr>
+<tr class="even">
+<td><code>value</code></td>
+<td>The Health ID, for example <code>FH9634402</code></td>
+</tr>
+</tbody>
 </table>
-
-<p>Nine billion valid numbers, against roughly one hundred billion eleven-digit strings
-that look plausible but fail validation. Only about one randomly chosen eleven-digit string
-in eleven is a well-formed Health ID.</p>
-
-<h3>Sufficiency for Nepal</h3>
-
-<p>Nepal's population is approximately thirty million, with roughly half a million births
-per year.</p>
-
+<h2 id="health-id-format-and-algorithm">Health ID Format and
+Algorithm</h2>
+<h3 id="format">Format</h3>
+<p><strong>Health ID format</strong></p>
 <table>
-<tr><th style="width:60%">Scenario</th><th style="width:20%">IDs used</th><th style="width:20%">Space consumed</th></tr>
-<tr><td>Entire current population enrolled</td><td>30 million</td><td>0.33%</td></tr>
-<tr><td>After 50 years of universal birth registration</td><td>about 55 million</td><td>0.61%</td></tr>
-<tr><td>After 100 years</td><td>about 80 million</td><td>0.89%</td></tr>
-<tr><td>After 200 years</td><td>about 130 million</td><td>1.4%</td></tr>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Property</th>
+<th>Value</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Pattern</td>
+<td><code>LLDDDDDDC</code>: 2 uppercase letters, 6 digits, 1 check
+digit; regular expression <code>^[A-Z]{2}\d{7}$</code></td>
+</tr>
+<tr class="even">
+<td>Length</td>
+<td>9 characters</td>
+</tr>
+<tr class="odd">
+<td>Content</td>
+<td>Random, from a cryptographically secure generator
+(<code>crypto.randomInt</code>); encodes no demographics, facility or
+date</td>
+</tr>
+<tr class="even">
+<td>Capacity</td>
+<td>26 x 26 x 10^6 = 676,000,000 bodies (derived from the format)</td>
+</tr>
+<tr class="odd">
+<td>Legacy format</td>
+<td>11 digits (<code>^\d{11}$</code>) with a valid Damm check digit over
+all 11 digits; still accepted on input</td>
+</tr>
+<tr class="even">
+<td>Example</td>
+<td><code>FH9634402</code></td>
+</tr>
+</tbody>
 </table>
-
-<p>Even after two centuries of continuous nationwide enrolment, under ninety-nine percent
-of the number space remains unused. The scheme is not close to any capacity limit and will
-not need to be widened.</p>
-
-<h3>Why low occupancy is the point</h3>
-
-<p>Headroom is not merely about running out of numbers. Because a random draw is used, the
-probability that a newly drawn number is already taken is equal to the fraction of the
-space in use. At one third of one percent occupancy, a first-draw collision occurs
-approximately once in every three hundred registrations, and the uniqueness check resolves
-it silently by drawing again. Even at the two-hundred-year figure, roughly one draw in
-seventy needs a retry. The generator never comes under pressure, and issuing a number never
-becomes slow.</p>
-
-<p>Sparse occupancy also means that a mistyped number is overwhelmingly likely to be an
-unissued number rather than another patient's number — a second, independent layer of
-protection sitting behind the check digit.</p>
-
-<h2>7. Summary</h2>
-
+<h3 id="check-digit">Check Digit</h3>
+<p>The check digit is computed with the Damm algorithm, which uses a 10
+x 10 totally anti-symmetric quasigroup table with a zero diagonal (“Damm
+operation table T (row = interim, column = digit)”). Before the
+calculation, each letter of the body is encoded as two decimal digits,
+<code>A=00</code> to <code>Z=25</code>. For example, the body
+<code>FH963440</code> is encoded as <code>0507963440</code>.</p>
+<p>Calculation:</p>
+<ol type="1">
+<li>Encode the 8-character body as 10 digits (two per letter, then the
+six digits).</li>
+<li>Set <code>interim = 0</code>. For each digit <code>d</code> in
+order, set <code>interim = T[interim][d]</code>.</li>
+<li>The check digit is the final <code>interim</code>.</li>
+</ol>
+<p>Validation repeats the calculation over the encoded body followed by
+the check digit; the Health ID is valid when the result is
+<code>0</code>.</p>
+<p><strong>Damm operation table T (row = interim, column =
+digit)</strong></p>
 <table>
-<tr><th style="width:36%">Question</th><th style="width:64%">Answer</th></tr>
-<tr><td>How is a Health ID generated?</td><td>Ten random digits with a non-zero leading digit, plus a Damm check digit. Eleven digits in total.</td></tr>
-<tr><td>Why random?</td><td>It discloses nothing, cannot be enumerated or guessed, needs no central allocator, and embeds no fact that can later become wrong.</td></tr>
-<tr><td>What stops two people sharing a number?</td><td>A pre-issue uniqueness check, backed by the clinical repository using the Health ID as its primary key, where a duplicate is not representable.</td></tr>
-<tr><td>What stops one person getting two numbers?</td><td>The master patient index. It matches on demographics and returns the existing Health ID; a new number is only minted for a genuinely new person.</td></tr>
-<tr><td>What does the Damm digit contribute?</td><td>Instant rejection of mistyped numbers at the point of entry, including the 0/9 swap and twin errors that Luhn does not detect.</td></tr>
-<tr><td>How many numbers exist?</td><td>Nine billion.</td></tr>
-<tr><td>Is that enough for Nepal?</td><td>Yes, with very large margin. Universal enrolment for two hundred years would consume under two percent of the space.</td></tr>
+<thead>
+<tr class="header">
+<th>T</th>
+<th>0</th>
+<th>1</th>
+<th>2</th>
+<th>3</th>
+<th>4</th>
+<th>5</th>
+<th>6</th>
+<th>7</th>
+<th>8</th>
+<th>9</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>0</td>
+<td>0</td>
+<td>3</td>
+<td>1</td>
+<td>7</td>
+<td>5</td>
+<td>9</td>
+<td>8</td>
+<td>6</td>
+<td>4</td>
+<td>2</td>
+</tr>
+<tr class="even">
+<td>1</td>
+<td>7</td>
+<td>0</td>
+<td>9</td>
+<td>2</td>
+<td>1</td>
+<td>5</td>
+<td>4</td>
+<td>8</td>
+<td>6</td>
+<td>3</td>
+</tr>
+<tr class="odd">
+<td>2</td>
+<td>4</td>
+<td>2</td>
+<td>0</td>
+<td>6</td>
+<td>8</td>
+<td>7</td>
+<td>1</td>
+<td>3</td>
+<td>5</td>
+<td>9</td>
+</tr>
+<tr class="even">
+<td>3</td>
+<td>1</td>
+<td>7</td>
+<td>5</td>
+<td>0</td>
+<td>9</td>
+<td>8</td>
+<td>3</td>
+<td>4</td>
+<td>2</td>
+<td>6</td>
+</tr>
+<tr class="odd">
+<td>4</td>
+<td>6</td>
+<td>1</td>
+<td>2</td>
+<td>3</td>
+<td>0</td>
+<td>4</td>
+<td>5</td>
+<td>9</td>
+<td>7</td>
+<td>8</td>
+</tr>
+<tr class="even">
+<td>5</td>
+<td>3</td>
+<td>6</td>
+<td>7</td>
+<td>4</td>
+<td>2</td>
+<td>0</td>
+<td>9</td>
+<td>5</td>
+<td>8</td>
+<td>1</td>
+</tr>
+<tr class="odd">
+<td>6</td>
+<td>5</td>
+<td>8</td>
+<td>6</td>
+<td>9</td>
+<td>7</td>
+<td>2</td>
+<td>0</td>
+<td>1</td>
+<td>3</td>
+<td>4</td>
+</tr>
+<tr class="even">
+<td>7</td>
+<td>8</td>
+<td>9</td>
+<td>4</td>
+<td>5</td>
+<td>3</td>
+<td>6</td>
+<td>2</td>
+<td>0</td>
+<td>1</td>
+<td>7</td>
+</tr>
+<tr class="odd">
+<td>8</td>
+<td>9</td>
+<td>4</td>
+<td>3</td>
+<td>8</td>
+<td>6</td>
+<td>1</td>
+<td>7</td>
+<td>2</td>
+<td>0</td>
+<td>5</td>
+</tr>
+<tr class="even">
+<td>9</td>
+<td>2</td>
+<td>5</td>
+<td>8</td>
+<td>1</td>
+<td>4</td>
+<td>3</td>
+<td>6</td>
+<td>7</td>
+<td>9</td>
+<td>0</td>
+</tr>
+</tbody>
 </table>
-
+<p>Reasons for choosing Damm, as recorded in the source design
+documents: over a digit string it detects every single-digit error and
+every adjacent transposition with one table, and a mistyped Health ID
+can be rejected without a database lookup.</p>
+<blockquote>
+<p>Note: These detection guarantees apply to the encoded digit string. A
+mistyped letter changes a two-digit pair in the encoding, which is not
+covered by the single-digit guarantee. The detection rate for letter
+errors has not been assessed in the supplied sources.</p>
+</blockquote>
+<h3 id="generation">Generation</h3>
+<ol type="1">
+<li>Draw 2 random letters (A to Z) and 6 random digits with
+<code>crypto.randomInt</code>.</li>
+<li>Append the Damm check digit.</li>
+<li>Reserve it:
+<code>INSERT INTO health_ids (health_id, status) VALUES (&lt;candidate&gt;, &#39;reserved&#39;) ON CONFLICT DO NOTHING</code>.
+If the ID already exists, repeat from step 1, up to 5 attempts.</li>
+<li>If all 5 attempts collide, allocation fails: the request is refused
+with <code>502</code>, and nothing is registered in JeMPI or written to
+HAPI. An unchecked Health ID is never issued.</li>
+</ol>
+<p><strong>Health ID register (<code>health_ids</code>, database
+<code>identity</code>)</strong></p>
+<table>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Column</th>
+<th>Rule</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>health_id</code></td>
+<td>Primary key: one ID can never go to two people</td>
+</tr>
+<tr class="even">
+<td><code>golden_uid</code></td>
+<td>Unique: one ID per JeMPI golden record</td>
+</tr>
+<tr class="odd">
+<td><code>status</code></td>
+<td><code>reserved</code> (registration in progress),
+<code>active</code>, <code>retired</code></td>
+</tr>
+<tr class="even">
+<td><code>replaced_by</code></td>
+<td>On a retired ID, the survivor’s ID after a merge</td>
+</tr>
+<tr class="odd">
+<td><code>created_at</code></td>
+<td>Time of issue</td>
+</tr>
+</tbody>
+</table>
+<p>A reservation that is not used (the person already has a Health ID,
+or the registration fails) is released. Retired IDs stay in the table
+and are never reissued. Before go-live on a stack that already holds
+Patients, every Health ID already in HAPI is loaded into the register
+(<code>backfill-health-ids.js</code>).</p>
+<blockquote>
+<p>Note: With 676 million possible bodies, the chance that a new
+candidate collides grows with the registered population (about 4.5% per
+attempt at 30 million people). Regeneration absorbs this; the capacity
+should be reviewed if the population approaches a large fraction of the
+space.</p>
+</blockquote>
+<h3 id="verified-test-vectors">Verified Test Vectors</h3>
+<p><strong>Unit test vectors
+(<code>test/healthId.test.ts</code>)</strong></p>
+<table>
+<thead>
+<tr class="header">
+<th>Input</th>
+<th>Expected</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Encode <code>AA481242</code></td>
+<td><code>0000481242</code></td>
+</tr>
+<tr class="even">
+<td>Encode <code>BZ000000</code></td>
+<td><code>0125000000</code></td>
+</tr>
+<tr class="odd">
+<td>Check digit of <code>AA481242</code></td>
+<td><code>3</code>, so <code>AA4812423</code> is valid</td>
+</tr>
+<tr class="even">
+<td><code>AA4812424</code></td>
+<td>Invalid (wrong check digit)</td>
+</tr>
+<tr class="odd">
+<td><code>Aa4812423</code>, <code>A14812423</code>,
+<code>AA481242</code></td>
+<td>Invalid (format)</td>
+</tr>
+<tr class="even">
+<td><code>1234567890</code> plus its Damm digit</td>
+<td>Valid legacy Health ID</td>
+</tr>
+</tbody>
+</table>
+<h2 id="identity-resolution">Identity Resolution</h2>
+<p>For every Patient received through <code>POST /fhir/Patient</code>, a
+Patient entry in a <code>POST /fhir</code> Bundle, or a CDRS row on
+<code>/transform/cdrs</code>:</p>
+<ol type="1">
+<li><strong>Scope MRNs.</strong> An MRN on the shared
+<code>hospital-mrn</code> system is moved to the caller’s system
+<code>…/hospital-mrn/&lt;NHFR&gt;</code> with type <code>MR</code>;
+another facility’s MRN system is refused (<code>403</code>). The caller
+is the verified token’s client.</li>
+<li><strong>Check a client-supplied Health ID</strong> against the
+register, as described in “Identifiers”.</li>
+<li><strong>Reserve a candidate Health ID</strong> in the register
+(“Health ID Format and Algorithm”).</li>
+<li><strong>Register with JeMPI.</strong> <code>POST /crRegister</code>
+with <code>candidateThreshold: 0.9</code>, the demographics in “FHIR to
+JeMPI demographic mapping”, and the candidate as <code>auxId</code>.
+JeMPI’s demographics are updated with the incoming values. The response
+gives the golden record: new, linked probabilistically, or matched
+deterministically.</li>
+<li><strong>Bind the Health ID.</strong> A golden record that already
+has an active Health ID keeps it, and the reservation is released (a
+returning person keeps the Health ID). A new golden record binds the
+reservation (<code>reserved</code> becomes <code>active</code>). If two
+hospitals register the same new person at the same moment, the unique
+<code>golden_uid</code> lets only one bind; the other reuses that
+ID.</li>
+<li><strong>Stamp the Patient</strong> with
+<code>nepal-health-id</code>, <code>jempi-golden-uid</code> and the
+<code>source-facility</code> tag.</li>
+<li><strong>Store.</strong> The existing Patient is read by Health ID;
+if the read fails, stop with <code>502</code>. An existing Patient keeps
+every other hospital’s MRN and its first
+<code>managingOrganization</code>, and is written with
+<code>PUT Patient/&lt;id&gt;</code> and <code>If-Match</code> on the
+version read, so a concurrent change is answered <code>409</code>
+instead of being overwritten. A new person is created with
+<code>If-None-Exist</code> on the Health ID. The identity mediator
+writes with its own client token; the caller’s token must carry
+<code>system/Patient.c</code> (new person) or
+<code>system/Patient.u</code> (existing person).</li>
+</ol>
+<p><strong>FHIR to JeMPI demographic mapping</strong></p>
+<table>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>JeMPI field</th>
+<th>FHIR source</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>givenName</code>, <code>familyName</code></td>
+<td><code>name</code> (official, else first)</td>
+</tr>
+<tr class="even">
+<td><code>gender</code></td>
+<td><code>gender</code></td>
+</tr>
+<tr class="odd">
+<td><code>dob</code></td>
+<td><code>birthDate</code> without dashes</td>
+</tr>
+<tr class="even">
+<td><code>phoneNumber</code></td>
+<td>First <code>telecom</code> of system <code>phone</code></td>
+</tr>
+<tr class="odd">
+<td><code>city</code></td>
+<td><code>address[0].city</code></td>
+</tr>
+<tr class="even">
+<td><code>nationalId</code></td>
+<td>National ID (<code>http://donidcr.gov.np</code>), else HIB insurance
+number (<code>http://hib.gov.np</code>)</td>
+</tr>
+<tr class="odd">
+<td><code>sourceId.facility</code></td>
+<td>Authenticated client (NHFR code)</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Failure behaviour</strong></p>
+<table>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Failure</th>
+<th>Result</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>JeMPI unreachable or timed out</td>
+<td><code>502</code> OperationOutcome; nothing written to HAPI</td>
+</tr>
+<tr class="even">
+<td>No golden UID returned</td>
+<td><code>502</code> <code>no goldenUid returned</code></td>
+</tr>
+<tr class="odd">
+<td>No unique Health ID after 5 attempts</td>
+<td><code>502</code>
+<code>Could not allocate a unique Health ID after 5 attempts</code>;
+nothing registered or written</td>
+</tr>
+<tr class="even">
+<td>Existing Patient cannot be read</td>
+<td><code>502</code>; nothing written</td>
+</tr>
+<tr class="odd">
+<td>Health ID in JeMPI registered to another person</td>
+<td><code>409</code>; nothing written</td>
+</tr>
+<tr class="even">
+<td>Same new person registered concurrently and binding lost twice</td>
+<td><code>409</code>; resend</td>
+</tr>
+<tr class="odd">
+<td>Patient changed by a concurrent request</td>
+<td><code>409</code>; resend</td>
+</tr>
+<tr class="even">
+<td>Client-supplied Health ID not issued by the register</td>
+<td><code>422</code></td>
+</tr>
+<tr class="odd">
+<td>Client-supplied Health ID retired, or belonging to another
+person</td>
+<td><code>409</code>, naming the replacement or the matched Health
+ID</td>
+</tr>
+<tr class="even">
+<td>HAPI write fails</td>
+<td><code>502</code> with the HAPI status</td>
+</tr>
+</tbody>
+</table>
+<h2 id="matching-rules">Matching Rules</h2>
+<h3 id="registration-jempi">Registration (JeMPI)</h3>
+<p>A new submission joins an existing golden record without scoring when
+either deterministic rule holds:</p>
+<ol type="1">
+<li><code>eq(national_id)</code></li>
+<li><code>eq(given_name) and eq(family_name) and eq(dob) and eq(phone_number) and eq(gender)</code></li>
+</ol>
+<p>Otherwise JeMPI links probabilistically when the best candidate
+scores at least 0.9 (<code>JEMPI_CANDIDATE_THRESHOLD</code>), or creates
+a new golden record. The rules and the m and u weights are in
+<code>jempi-config/config-reference-link-dp.json</code>.</p>
+<blockquote>
+<p>Important: An exact name and phone match with no date of birth or
+national ID scores about 0.6 to 0.7, below 0.9, so each such visit
+creates a new golden record and a new Health ID. The duplicate review
+(“Reviewing Duplicate Patients”) finds these pairs. Send the date of
+birth whenever the source has it.</p>
+</blockquote>
+<h3 id="duplicate-review-identity-mediator">Duplicate Review (Identity
+Mediator)</h3>
+<p><strong>Duplicate review scoring</strong></p>
+<table>
+<colgroup>
+<col style="width: 50%" />
+<col style="width: 50%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Aspect</th>
+<th>Rule</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Blocking</td>
+<td>JeMPI <code>/customSearch/golden</code> with the configured blocking
+rule: given and family name, given name and date of birth, family name
+and date of birth, phone, or national ID</td>
+</tr>
+<tr class="even">
+<td>Scoring</td>
+<td>Fellegi-Sunter with the deployed JeMPI m and u weights; agreement
+adds <code>log2(m/u)</code>, disagreement adds
+<code>log2((1-m)/(1-u))</code>; normalised over compared fields</td>
+</tr>
+<tr class="odd">
+<td>Comparison</td>
+<td><code>dob</code>, <code>national_id</code>,
+<code>phone_number</code> exact; names, gender and city Jaro-Winkler
+(agreement at 0.92 or above)</td>
+</tr>
+<tr class="even">
+<td>Missing values</td>
+<td>Skipped, not scored as disagreement; placeholder phones count as
+missing</td>
+</tr>
+<tr class="odd">
+<td>Discriminating field</td>
+<td>A pair must agree on at least one of <code>dob</code>,
+<code>national_id</code>, <code>phone_number</code></td>
+</tr>
+<tr class="even">
+<td>Bands</td>
+<td>Below 0.65 not queued; 0.65 to below 0.75 <code>possible</code>;
+0.75 and above <code>likely</code></td>
+</tr>
+<tr class="odd">
+<td>Decision</td>
+<td>Always human; nothing is merged automatically</td>
+</tr>
+</tbody>
+</table>
+<h2 id="effect-of-a-merge-on-the-health-id">Effect of a Merge on the
+Health ID</h2>
+<p>When an administrator merges two golden records:</p>
+<ol type="1">
+<li>The review task is locked (<code>SELECT … FOR UPDATE NOWAIT</code>)
+for the whole merge, so no second merge or dismissal of the pair can
+run. Both Health IDs are read before any change, because JeMPI deletes
+the losing golden record when its last interaction leaves.</li>
+<li>JeMPI relinks each of the loser’s interactions to the survivor.</li>
+<li>In HAPI, clinical records move to the surviving Patient; the loser’s
+other-hospital MRNs are copied to it; the survivor gets
+<code>link: replaces</code>. Both Patients are written with
+<code>If-Match</code>.</li>
+<li>The losing Patient is kept with <code>active: false</code> and
+<code>link: replaced-by</code>. Its Health ID and golden UID are not
+copied to the survivor, so a search on the retired Health ID returns
+only the retired record, which forwards to the survivor. Clinical
+records are moved once more, so records written during the merge also
+reach the survivor.</li>
+<li>In the register, the loser’s Health ID becomes <code>retired</code>
+with <code>replaced_by</code> set to the survivor’s ID. It is never
+reissued, and a client that sends it is told the replacement.</li>
+<li>New clinical records that still name the retired Patient are
+rewritten to the survivor by HAPI before storage.</li>
+</ol>
+<p>The survivor keeps exactly one Health ID. No split operation exists;
+a wrong merge must be corrected by hand.</p>
+<h2 id="verification">Verification</h2>
+<p><strong>Verified Health ID outcomes</strong></p>
+<table>
+<colgroup>
+<col style="width: 33%" />
+<col style="width: 33%" />
+<col style="width: 33%" />
+</colgroup>
+<thead>
+<tr class="header">
+<th>Case</th>
+<th>Result</th>
+<th>Evidence</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>New person</td>
+<td>New golden record and Health ID <code>FH9634402</code></td>
+<td>15, 27</td>
+</tr>
+<tr class="even">
+<td>Same visit re-sent</td>
+<td>Same Patient and Health ID</td>
+<td>16</td>
+</tr>
+<tr class="odd">
+<td>Same person at another hospital</td>
+<td>Same golden record and Health ID; both MRNs kept</td>
+<td>18</td>
+</tr>
+<tr class="even">
+<td>Same national ID re-registered</td>
+<td>Same Patient id and Health ID (<code>200</code>)</td>
+<td>35, 36</td>
+</tr>
+<tr class="odd">
+<td>Merge</td>
+<td>Loser’s Health ID retired, survivor’s Health ID kept</td>
+<td>54</td>
+</tr>
+</tbody>
+</table>
 </body>
 </html>

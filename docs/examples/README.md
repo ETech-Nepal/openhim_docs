@@ -1,20 +1,23 @@
 # examples/
 
-Copy-ready samples referenced by the docs. **All secrets are placeholders** —
-replace before use. Never commit a filled-in copy.
+Copy-ready samples. All secrets are empty placeholders; never commit a filled-in copy.
 
-| File | Use | Real source in repo |
-|---|---|---|
-| `environment.example` | annotated superset of all five `.env` files | `*/.env.example`, root `.env` (from `deploy-vps.sh`) |
-| `Caddyfile-domain.conf` | reference copy of the `vps` reverse proxy | `Caddyfile` |
-| `Caddyfile-ip.conf` | reference copy of the `vps-ip` test proxy | `Caddyfile.ip` |
-| `patient.sample.json` | synthetic Patient for `POST /fhir/Patient` | `DEMO.md` §5 |
-| `cdrs-row.sample.json` | synthetic raw CDRS row for `POST /ingest` | `keycloak/SETUP.md` §8b |
+| File | Use | Source |
+| --- | --- | --- |
+| `environment.example` | The single-stack root `.env` and the three mediator `env/*.env` templates in one file | `single_stack/.env.example`, `single_stack/env/*.env.example` |
+| `Caddyfile-domain.conf` | Reference copy of the `vps` reverse proxy | `single_stack/Caddyfile` |
+| `Caddyfile-ip.conf` | Reference copy of the `vps-ip` test proxy | `single_stack/Caddyfile.ip` |
+| `cdrs-row.sample.json` | Synthetic CDRS request body (array of rows) for `POST /transform/cdrs` | Smoke test, [05](../05-vps-deployment.md) |
+| `patient.sample.json` | Synthetic NP Core Patient for `POST /fhir/Patient` | Evidence case 35 |
 
-Apply the env sample per service:
+Use the real templates in `single_stack/` when deploying; these copies are for reading.
+
+Send the CDRS sample (after onboarding the hospital):
 
 ```bash
-# each service reads only its own keys; the rest are ignored
-cp docs/examples/environment.example mediator/.env
-# then delete the lines that don't belong to `mediator` and fill placeholders
+TOKEN="$(./scripts/get-hospital-token.sh <NHFR_CODE>)"
+URL=https://localhost:5000/transform/cdrs
+curl -k -sS -X POST "$URL" -H "Authorization: DPoP $TOKEN" \
+  -H "DPoP: $(./scripts/dpop-proof.sh keys/<NHFR_CODE>.key.pem POST "$URL" "$TOKEN")" \
+  -H 'Content-Type: application/json' -d @cdrs-row.sample.json
 ```

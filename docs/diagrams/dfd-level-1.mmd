@@ -1,44 +1,25 @@
-%% DFD Level 1 — major processes and data stores.
-flowchart TB
-    EMR["Hospital EMR"]
-    CDRS["CDRS dump script"]
-    ADMINU["Admin"]
-    PATIENT["Patient portal BFF"]
-    KC["Keycloak"]
-    JEMPI["JeMPI"]
-
-    P1(("1.0 Authenticate & route (OpenHIM Core)"))
-    P2(("2.0 Convert intake (fhir-intake-mediator)"))
-    P3(("3.0 Resolve identity & persist (mediator)"))
-    P4(("4.0 Pass-through resource (mediator)"))
-    P5(("5.0 Duplicate review & merge (admin-mediator)"))
-    P6(("6.0 Patient summary (patient-portal-mediator)"))
-
-    DS1[("D1 OpenHIM Mongo — clients/channels/transactions")]
-    DS2[("D2 HAPI Postgres — FHIR resources")]
-    DS3[("D3 admin_review Postgres — review_tasks")]
-    DS4[("D4 JeMPI Dgraph — golden records/interactions")]
-
-    EMR -->|"JWT + FHIR"| P1
-    CDRS -->|"JWT + raw row"| P1
-    ADMINU -->|"JWT/Basic + decision"| P1
-    PATIENT -->|"Basic + X-Patient-Token"| P1
-    KC -->|"realm public key"| P1
-    P1 -->|"transaction + orchestrations"| DS1
-    P1 -->|"raw row + X-OpenHIM-ClientID"| P2
-    P1 -->|"Patient write"| P3
-    P1 -->|"other resource / GET"| P4
-    P1 -->|"review request"| P5
-    P1 -->|"summary request"| P6
-    P2 -->|"GET Organization?identifier=nhfr|.."| P4
-    P2 -->|"Patient+Encounter Bundle"| P3
-    P3 <-->|"crRegister / crCandidates"| DS4
-    P3 -->|"conditional PUT Patient / Bundle"| DS2
-    P4 -->|"POST/GET FHIR"| DS2
-    P5 <-->|"gidsAll / customSearch / expandedGolden / relink"| DS4
-    P5 -->|"reconcile: move refs, retire loser"| DS2
-    P5 <-->|"upsert / claim / resolve task"| DS3
-    P5 -->|"queue + evidence"| ADMINU
-    P6 -->|"GET Patient?identifier=jempi-golden-uid|.. + fan-out"| DS2
-    P6 -->|"summary (no ids)"| PATIENT
-    P3 -->|"result"| EMR
+%% DFD level 1: processes inside the platform
+flowchart LR
+    H[Hospital / laboratory]:::ext
+    A[Administrator via portal BFF]:::ext
+    K[Keycloak]:::ext
+    J[(JeMPI)]:::ext
+    H -->|token request| K
+    H -->|CDRS rows, Bundles, FHIR requests| P1
+    A -->|review, merge, dismiss| P1
+    P1["1.0 Authenticate and route<br/>(OpenHIM Core)"] -->|JWKS| K
+    P1 -->|/transform/cdrs, /fhir Bundle| P2["2.0 Validate and map<br/>(transform mediator)"]
+    P1 -->|/fhir/Patient| P3["3.0 Resolve identity, issue Health ID<br/>(identity mediator)"]
+    P1 -->|other /fhir| P4["4.0 Enforce access rules, store<br/>(HAPI + plugin)"]
+    P1 -->|/admin| P5["5.0 Duplicate review and merge<br/>(identity mediator)"]
+    P2 -->|Patients| P3
+    P2 -->|clinical entries, client token| P4
+    P3 <-->|register, candidates| J
+    P3 -->|Patient upsert| P4
+    P3 --- D2[(D2 identity DB<br/>health_ids, review_tasks)]
+    P5 --- D2
+    P5 <-->|relink| J
+    P5 -->|move records, retire loser| P4
+    P4 --- D1[(D1 HAPI DB)]
+    P1 --- D3[(D3 MongoDB<br/>transaction log)]
+    classDef ext fill:#eee,stroke:#555

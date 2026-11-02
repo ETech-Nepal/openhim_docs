@@ -1,100 +1,81 @@
-# 01 — System Overview
+# 01. System Overview
 
-## 1. What this system is
+## Architecture Overview
 
-An OpenHIE-style health information exchange sandbox. Client systems (hospital
-EMRs, a CDRS data dump, a patient portal) send FHIR R4 traffic to **OpenHIM
-Core**, which authenticates the caller and routes the request by URL pattern to a
-**mediator**. The mediator orchestrates calls to **JeMPI** (patient identity) and
-**HAPI FHIR** (clinical storage), then returns an OpenHIM response envelope so
-every downstream call is captured in the OpenHIM transaction log.
+The platform is an OpenHIE-style health information exchange. Hospital systems and the administration portal call a single front door, OpenHIM Core, using FHIR R4 over HTTPS. OpenHIM authenticates every caller, routes the request by channel, and records every request and every downstream call as a transaction. Patient writes go to the identity mediator, which resolves identity in JeMPI, issues the Health ID and writes the Patient. CDRS rows and FHIR Bundles go to the transform mediator, which maps and validates them, sends Patients to the identity mediator and the clinical entries to HAPI. All other FHIR reads and writes go straight to HAPI FHIR, which stores the clinical records, validates them against NP Core 1.0.0, and enforces the access rules itself through a plugin. Keycloak issues client tokens that carry SMART v2 scopes; the client's own token travels with every hop that writes on its behalf, so a client's rights are the same whichever route it uses. JeMPI, deployed as its own Docker Swarm stack, is the Master Patient Index (MPI).
 
-Source: `README.md`, `FHIR_MEDIATOR_IMPLEMENTATION.md` §0, `docker-compose.yml`.
+![Component architecture of the platform](diagrams/components.png)
 
-## 2. Components (current implementation)
+*Component architecture of the platform*
 
-| Component | Image / source | Role | Host port(s) |
-|---|---|---|---|
-| OpenHIM Core | `jembi/openhim-core:latest` | Client auth (Basic + Keycloak JWT), channel routing, transaction log | `8080` (API), `5000` (HTTPS tx), `127.0.0.1:5001` (HTTP tx) |
-| OpenHIM Console | `organsushi/medisha-him:latest` | Admin web UI for OpenHIM | `9000` |
-| MongoDB | `mongo:4.0` | OpenHIM's datastore (clients, channels, transactions) | none (internal) |
-| HAPI FHIR | `hapiproject/hapi:latest` | FHIR R4 clinical store + Tester UI | `127.0.0.1:8081` |
-| HAPI Postgres | `postgres:16-alpine` | HAPI's relational store | none (internal) |
-| Keycloak | `quay.io/keycloak/keycloak:26.7.2` | Issues RS256 JWTs for clients; realm `openhie` | `127.0.0.1:8083` |
-| FHIR MPI Orchestrator (`mediator`) | `./mediator` (Node 20) | Patient writes → JeMPI → Health ID → HAPI upsert; other resources pass-through | none (internal `mediator:4000`) |
-| FHIR Intake mediator | `./fhir-intake-mediator` | `POST /ingest`: raw CDRS row → FHIR Bundle → orchestrator; FHIR pass-through | none (internal `:4003`) |
-| Admin Review mediator | `./admin-mediator` | Duplicate-patient review queue + merge in JeMPI **and** HAPI | none (internal `:4002`) |
-| Patient Portal mediator | `./patient-portal-mediator` | Read-only patient-scoped aggregate view over HAPI | none (internal `:4001`) |
-| Caddy (`caddy` / `caddy-ip`) | `caddy:2-alpine` | Reverse proxy + automatic TLS. **VPS only**, behind compose profiles `vps` / `vps-ip` | `80`, `443` |
-| JeMPI | **Not in this compose.** Separate VPS (`202.51.71.81`), reached at `http://10.8.0.1:50000/JeMPI` (WireGuard) or `http://202.51.71.81:50000/JeMPI` (public) | External MPI: golden records, probabilistic + deterministic linking | — |
-| Admin portal UI | Referenced as `../../admin_portal` in `admin-mediator/README.md` — **not in this repository** | Web UI for the duplicate-review queue | — (**Requires confirmation**) |
-| CDRS dump script | Referenced as `FHIR_mediator/` in `keycloak/SETUP.md` §8a — **not in this repository** | Python script that replays CDRS SQLite rows into `/ingest` | — (**Requires confirmation**) |
+"Component architecture of the platform" shows the components. "Context data flow diagram (DFD Level 0)" shows the platform as a single process with its external entities (DFD Level 0).
 
-## 3. Request lifecycle (Patient write)
+> Note: In "Context data flow diagram (DFD Level 0)" the label "CDRS dump script" refers to the hospital-side adapter (`FHIR_mediator`) described in the identity and matching reference (`docs/11-mpi-jempi.md`).
 
-```mermaid
-sequenceDiagram
-    participant EMR as Hospital EMR
-    participant KC as Keycloak
-    participant HIM as OpenHIM Core
-    participant MED as mediator (:4000)
-    participant JEMPI as JeMPI (:50000)
-    participant HAPI as HAPI FHIR (:8080)
+![Context data flow diagram (DFD Level 0)](diagrams/dfd-level-0.png)
 
-    EMR->>KC: client_credentials + private_key_jwt
-    KC-->>EMR: RS256 access token (sub = NHFR code)
-    EMR->>HIM: POST /fhir/Patient  (Bearer token)
-    HIM->>HIM: verify JWT vs realm-public.pem; map sub → Client; match channel ^/fhir(/.*)?$
-    HIM->>MED: forward + X-OpenHIM-ClientID: <NHFR>
-    MED->>MED: mint or reuse Nepal Health ID (Damm-checked)
-    MED->>JEMPI: POST /crRegister  (demographics + auxId = Health ID)
-    JEMPI-->>MED: goldenUID (+ stored auxId on re-registration)
-    MED->>JEMPI: POST /crCandidates  (resolve golden UID / stored Health ID on dup)
-    MED->>HAPI: GET /Patient?identifier=nepal-health-id|<id>  (read-before-merge)
-    MED->>HAPI: PUT /Patient?identifier=nepal-health-id|<id>  (conditional upsert)
-    HAPI-->>MED: 200/201 Patient (opaque server id)
-    MED-->>HIM: OpenHIM envelope + orchestrations
-    HIM-->>EMR: unwrapped FHIR Patient
-```
+*Context data flow diagram (DFD Level 0)*
 
-Sources: `mediator/src/handlers/patient.js`, `mediator/src/fhir/patientIdentity.js`,
-`mediator/src/providers/jempiProvider.js`, `mediator/src/fhir/healthId.js`,
-`docker-compose.yml` (openhim-core `authentication_*` env), `DEMO.md` §5.
+## Components
 
-## 4. Two identifiers per patient
+### Component Catalogue
 
-| Identifier | System URI | Generated by | Purpose |
-|---|---|---|---|
-| Nepal Health ID | `http://mohp.gov.np/fhir/NamingSystem/nepal-health-id` | `mediator/src/fhir/healthId.js` `generateHealthId()` | Human-facing card number; also the key for the HAPI conditional upsert |
-| JeMPI golden UID | `http://mohp.gov.np/fhir/NamingSystem/jempi-golden-uid` | JeMPI (`crRegister` response) | Machine-side cross-source dedup key |
+**Platform components**
 
-They are mapped 1:1. The Health ID is stored as JeMPI's `auxId` so a repeat
-registration of the same person returns the same Health ID without a HAPI search.
-Source: `mediator/src/fhir/healthId.js` header comment, `DEMO.md` "Health ID —
-what it is".
+| Component | Purpose | Technology | Interfaces | Responsibility |
+| --- | --- | --- | --- | --- |
+| OpenHIM Core | Interoperability layer | OpenHIM 8.5.1, ETech-Nepal build `ghcr.io/etech-nepal/openhim-core:master` with JWKS and DPoP verification | 5000 HTTPS transactions; 5001 HTTP (loopback); 8080 API (loopback) | Authentication, channel routing, transaction log |
+| OpenHIM Console | Administration user interface | Console 1.18.2, ETech-Nepal build `ghcr.io/etech-nepal/openhim-console:master` (Government of Nepal branding) | 9000 (loopback) | Clients, channels, mediators, transactions |
+| Keycloak | Identity provider | Keycloak 26.7.2 in production mode (`start`), PostgreSQL database `keycloak`, realm `openhie`, feature `dpop` | 8083 (loopback); token and JWKS endpoints | Issues RS256, DPoP-bound access tokens |
+| HAPI FHIR JPA server with access rules | Clinical record store and access control | HAPI FHIR 8.12.0 (FHIR 4.0.1), PostgreSQL 16, Java interceptor module `hapi-interceptors` built into image `openhie-hapi` | 8081 `/fhir` (loopback) | Stores FHIR resources; validates writes against NP Core 1.0.0; verifies the token on every request; SMART scopes, facility ownership, read limits, Patient-write lock, retired-Patient redirect |
+| Identity mediator | Patient identity | Node.js 24 LTS mediator `openhie-identity-mediator` | `/fhir/Patient` and `/admin` channels, port 4002 | JeMPI match, Health ID issuing (`health_ids`), HAPI Patient upsert, duplicate scan, merge and dismiss |
+| Transform mediator | Non-FHIR input and Bundles | Node.js 24 LTS mediator `fhir-transform-mediator`, configuration-driven apps | `/transform/cdrs` and `/fhir` Bundle channels, port 4005 | Validates CDRS rows and Bundles, maps rows to NP Core, Patients to the identity mediator, clinical entries to HAPI with the client's token |
+| JeMPI | Master Patient Index | Separate Docker Swarm stack (JeMPI 1.1.0 line, Dgraph 23.1, Kafka 3.7, PostgreSQL 15) at `JEMPI_BASE_URL`: on its own host through a WireGuard tunnel, or on the platform host through `host.docker.internal` | API `/crRegister`, `/crCandidates`, `/relink`, `/customSearch/golden` and related on port 50000; JeMPI web interface on port 3000 | Golden records and interactions; deterministic and probabilistic linking |
+| MongoDB | OpenHIM data store | MongoDB 4.0 | Internal only | OpenHIM configuration and transaction store |
+| PostgreSQL | Relational store | PostgreSQL 16 | Internal only | HAPI database `hapi`; identity database `identity` (Health ID register and review queue); Keycloak database `keycloak`; one database role per owner |
+| Caddy (VPS only) | Reverse proxy and TLS | `caddy:2-alpine`, Compose profile `vps` | 80, 443 | Let's Encrypt certificates; proxies four subdomains |
+| Patient portal mediator (optional) | Read-only patient view | Node.js 24 LTS mediator `openhie-patient-portal-mediator` | `/patient-portal` channel, port 4001 | Resolves a Health ID; returns a patient-scoped summary for a verified patient session |
+| Hospital-side adapter | EMR integration | Python 3.10 or later (`FHIR_mediator`) | Calls OpenHIM `/transform/cdrs` | Reads the hospital CDRS export and submits encounters |
 
-## 5. Data planes
+### Network Exposure
 
-- **Identity plane:** mediator ↔ JeMPI (`/crRegister`, `/crCandidates`,
-  `/expandedGoldenRecord`, `/customSearch/golden`, `/relink`, `/gidsAll`).
-- **Clinical plane:** mediators ↔ HAPI FHIR (`/Patient`, `/Encounter`,
-  `/Observation`, `/Organization`, `/Practitioner`, `/DocumentReference`,
-  `/Binary`, transaction Bundles).
-- **Control plane:** mediators ↔ OpenHIM Core API (`/mediators`, `/channels`,
-  `/clients`) for self-registration and channel upsert.
-- **Auth plane:** OpenHIM verifies JWTs offline against
-  `openhim-config/realm-public.pem` (extracted from Keycloak); it does **not**
-  call Keycloak at request time.
+**Listening ports and persistent data**
 
-## 6. What is not implemented (call-outs)
+| Component | Listens on | Reached by | Persistent data |
+| --- | --- | --- | --- |
+| OpenHIM Core | 5000 (HTTPS), 5001 (HTTP, loopback only), 8080 (API, loopback only) | Clients, Console, mediators | MongoDB `mongo-data` |
+| OpenHIM Console | 9000 (loopback only) | Administrators | None |
+| Keycloak | 8083 (loopback only) | Clients (token endpoint), OpenHIM (JWKS) | PostgreSQL database `keycloak` |
+| HAPI FHIR | 8081 (loopback only) | OpenHIM and the mediators inside the Docker network; onboarding script on the host | PostgreSQL `hapi-db-data`, Lucene index `hapi-lucene-data` |
+| Mediators | 4002 and 4005, Docker network only | OpenHIM routes only | Health ID register and review queue in PostgreSQL `identity` |
+| JeMPI | Port 50000 (API) and 3000 (web interface): on the WireGuard interface only when on its own host; on the host when co-located | Identity mediator; MPI operators (web interface) | JeMPI's own stores (Dgraph, PostgreSQL, Kafka) |
 
-- No TLS on OpenHIM's own transaction port except the container self-signed cert
-  (`:5000`); real TLS is added only by Caddy on a VPS. Source: `Caddyfile`,
-  `docker-compose.yml`.
-- HAPI FHIR validation against the NP Core IG is **disabled**
-  (`hapi-config/application.yaml`, `validation:` block commented out).
-- The mediator has no auth of its own — it trusts OpenHIM's channel/role check.
-  No mediator publishes a host port for that reason. Source: `docker-compose.yml`
-  comments on each mediator service.
-- Keycloak runs `start-dev` with an embedded H2 database; `docker compose down`
-  can wipe the realm. Source: `DEMO.md` warning block, `SETUP-WINDOWS.md` §10j.
+The mediators publish no host port. OpenHIM authenticates the caller (token and DPoP proof), checks the channel role and forwards the client's `Authorization` header. The mediators and HAPI verify that token again against the realm JWKS and take the caller's facility from it, never from a header or the payload. HAPI refuses every request without a valid token except `GET /metadata`, so a request that reaches port 8081 without passing OpenHIM still fails. Port 8081 is also bound to the host loopback interface, where the onboarding script uses it with the onboarding client's token to create Organizations and Practitioners. The OpenHIM API (8080) and Console (9000) are also bound to loopback; in domain mode Caddy reaches them on the Docker network.
+
+### OpenHIM Channels
+
+**OpenHIM channel configuration**
+
+| Channel | Path | Methods | Role | Route |
+| --- | --- | --- | --- | --- |
+| NP Patient Identity (priority 1) | `^/fhir/Patient(/[^/]+)?$` | POST, PUT | `hospital`, `laboratory` | `identity-mediator:4002` |
+| FHIR Middleware: fhir-bundle-v1 (priority 1) | `^/fhir/?$` | POST | `hospital`, `laboratory` | `transform-mediator:4005` |
+| FHIR Middleware: cdrs-v1 (priority 1) | `^/transform/cdrs/?$` | POST | `hospital` | `transform-mediator:4005` |
+| NP Patient Admin Review (priority 1) | `^/admin/.*$` | GET, POST | `np-admin-clients` | `identity-mediator:4002` |
+| NP Patient Portal (priority 1, optional) | `^/patient-portal/.*$` | GET | `patient-portal-clients` | `patient-portal-mediator:4001` |
+| NP FHIR write (priority 2) | `^/fhir/<Type>(/<id>)?$` | POST, PUT | `hospital`, `laboratory` | `fhir:8080` (HAPI) |
+| NP FHIR read (priority 2) | `^/fhir(/metadata\|/<Type>(/<id>)?(/_history…)?)?$` | GET, HEAD | `hospital`, `laboratory` | `fhir:8080` (HAPI) |
+
+OpenHIM matches the lower priority number first, so a Patient write or a Bundle never reaches the general HAPI channels. No channel allows DELETE. Every channel forwards the client's token. The channel role only selects the route; what a client may read and write is decided by the SMART scopes in its token ("Client types and SMART v2 scopes"), checked by HAPI and the identity mediator. The mediators create or update their own channels and send heartbeats when they start; the two HAPI channels are applied by `scripts/apply-hapi-channels.sh`. The deployed export is `evidence/openhim-channels.json`.
+
+**Client types and SMART v2 scopes**
+
+| Client type | Scopes |
+| --- | --- |
+| hospital | `system/Patient.crus`, `system/Encounter.crus`, `system/Observation.crus`, `system/DocumentReference.crus`, `system/Condition.crus`, `system/Procedure.crus`, `system/AllergyIntolerance.crus`, `system/Immunization.crus`, `system/MedicationRequest.crus`, `system/ServiceRequest.crus`, `system/DiagnosticReport.rs`, `system/Specimen.rs`, `system/Practitioner.rs`, `system/Organization.rs`, `system/Binary.r` |
+| laboratory | `system/Patient.crus`, `system/ServiceRequest.rs`, `system/Specimen.crus`, `system/Observation.crus`, `system/DiagnosticReport.crus`, `system/Organization.rs`, `system/Practitioner.rs` |
+| identity mediator | `system/Patient.crus`, `system/*.rus` (the only client HAPI accepts Patient writes from) |
+| onboarding (operators) | `system/Organization.crus`, `system/Practitioner.crus` |
+| admin portal | No FHIR scope; OpenHIM role `np-admin-clients` for `/admin` only |
+
+The types and scopes are kept in `keycloak/client-types.json`. Adding a client type or changing its scopes is a Keycloak change; no code changes. No client has a delete scope.

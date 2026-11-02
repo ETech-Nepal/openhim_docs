@@ -1,293 +1,219 @@
-# 11 — MPI (Master Patient Index) — JeMPI
+# 11. Master Patient Index (JeMPI)
 
-## 1. Purpose
+## F4 Patient Registration and Identity Resolution
 
-Give every person **one** cross-source identity regardless of how many hospitals
-register them or how their demographics vary. JeMPI holds **golden records**
-(one per person) and **interactions** (one per submission). The mediator resolves
-a golden UID for every Patient write *before* persisting to HAPI, and mints /
-reuses the Nepal Health ID off the golden record's `auxId`.
+**Function record F4**
 
-JeMPI is **external** to this compose stack — it runs on `202.51.71.81`, reached
-at `http://10.8.0.1:50000/JeMPI` (WireGuard) or `http://202.51.71.81:50000/JeMPI`
-(public). `:50000` is open (no Keycloak); `:50001` is Keycloak-protected and
-**not yet wired** (`FHIR_MEDIATOR_IMPLEMENTATION.md` §0.2, §9).
+| Field | Value |
+| --- | --- |
+| Function name | Patient registration and identity resolution |
+| Purpose | Link every submitted Patient to one JeMPI golden record and one Nepal Health ID, and store it idempotently in HAPI |
+| Actors or users | Transform mediator (F2, F3); any client posting to `/fhir/Patient` |
+| Preconditions | JeMPI reachable at `JEMPI_BASE_URL`; HAPI available |
+| Inputs | A Patient resource and the caller's verified token (facility code and scopes) |
+| Processing or behaviour | The seven steps listed after this table |
+| Outputs | Stored Patient with `nepal-health-id`, `jempi-golden-uid` and `source-facility` tag; `201` for a new person, `200` for a known one |
+| Business rules | Every Patient write in the platform goes through this function; HAPI refuses Patient writes from any other client. Client-supplied `id` and golden UID are discarded; a client-supplied Health ID is only checked. MRNs are scoped to the caller. Every other hospital's MRN on the existing Patient is kept. `managingOrganization` stays the first registering facility. An existing Patient is updated only if it has not changed since it was read (`If-Match`). The caller needs `system/Patient.c` for a new person and `system/Patient.u` for an existing one. |
+| Validation rules | JeMPI `candidateThreshold` 0.9; NP Core profile validation in HAPI |
+| Dependencies | JeMPI (`/crRegister`, `/crCandidates`); HAPI (with the identity mediator's own client token); F5 |
+| Exceptions | `403` scope missing or another facility's MRN system (case 37); `409` the Patient changed concurrently (resend), or a client-supplied Health ID belongs to another person or is retired; `422` NP Core violation or a client-supplied Health ID the register never issued; `502` JeMPI registration failed, no Health ID could be allocated, or the HAPI read or write failed |
+| Related screens | OpenHIM Console, Transactions: orchestrations `JeMPI register`, HAPI read, HAPI update or create |
+| Related APIs | `POST /fhir/Patient`, `PUT /fhir/Patient/{id}`; indirectly `POST /fhir` and `POST /transform/cdrs` |
+| Status | Implemented and verified (cases 15 to 18, 35 to 37) |
 
-## 2. Components
+Processing steps:
 
-| Component | Where | Role |
-|---|---|---|
-| JeMPI API | external VPS | `crRegister`, `crCandidates`, `expandedGoldenRecord(s)`, `customSearch/golden`, `relink`, `gidsAll`, `goldenRecordAuditTrail`, `countRecords`, `configuration` |
-| JeMPI Linker | external | probabilistic linking on the **async Kafka path only** (`LINKER_MATCH_THRESHOLD*`) |
-| `mediator` | this repo | write path: `POST /crRegister` per Patient (deterministic find-or-create) |
-| `admin-mediator` | this repo | duplicate review + merge (`customSearch/golden` + local scoring + `relink`) |
-| `jempi-config/config-reference-link-dp.json` | this repo | the linker rules + m/u weights to deploy on the JeMPI host |
+1. **Scope MRNs.** An MRN on the shared `hospital-mrn` system is moved to the caller's system with type `MR` and the caller's Organization as `assigner`; another facility's MRN system is refused (`403`).
+2. **Check a client-supplied Health ID** against the register (F5).
+3. **Reserve a candidate Health ID** in the register (F5). If none can be allocated, the request stops with `502` before JeMPI is called.
+4. **Register with JeMPI.** `POST /crRegister` with `candidateThreshold: 0.9` and the demographics in "FHIR to JeMPI field mapping". The candidate Health ID is sent as `auxId`. JeMPI returns the golden record: new, linked probabilistically, or matched deterministically.
+5. **Bind the Health ID.** A golden record that already has an active Health ID keeps it and the reservation is released; a new golden record binds the reservation.
+6. **Stamp the Patient** with `nepal-health-id`, `jempi-golden-uid` and the `source-facility` tag.
+7. **Store.** Read the existing Patient by Health ID; if the read fails, stop with `502`. For an existing Patient, keep every other hospital's MRN and `PUT Patient/<id>` with `If-Match` on the version read; a concurrent change is answered `409`. For a new person, `POST Patient` with `If-None-Exist` on the Health ID.
 
-## 3. Entry points into the MPI (from this stack)
+JeMPI registration payload (`evidence/openhim-trace-patient-new-person.json`):
 
-| Caller | JeMPI call | When |
-|---|---|---|
-| `mediator/src/providers/jempiProvider.js` `registerInteraction()` | `POST /crRegister` | every Patient write (single + each Patient in a Bundle) |
-| same | `POST /crCandidates` | when `crRegister` reports a deterministic duplicate (409 / `exists` body) with no golden UID |
-| same | `POST /expandedGoldenRecord` (`{gid}`) | `getGoldenRecord()` (used by tooling) |
-| `admin-mediator/src/providers/jempiProvider.js` | `GET /gidsAll` | scan: list all golden UIDs |
-| same | `POST /expandedGoldenRecords` (`{uidList}`) | scan: page through golden records |
-| same | `POST /customSearch/golden` (`{$or:[...]}`) | scan: fuzzy candidate discovery mirroring the config's probabilistic blocking rule |
-| same | `POST /relink` | merge: move an interaction onto the survivor golden |
-| same | `POST /goldenRecordAuditTrail` (`{gid}`) | `/admin/review/golden/:gid/audit` |
-| same | `GET /countRecords` | health/verification |
-
-## 4. Matching strategy (write path)
-
-Source: `mediator/src/providers/jempiProvider.js` `mapFhirPatientToJempi()`,
-`jempi-config/README.md`.
-
-### 4a. FHIR Patient → JeMPI `demographicData`
-
-| JeMPI field | From FHIR | Transform |
-|---|---|---|
-| `givenName` | `name[official].given` joined by space | — |
-| `familyName` | `name[official].family` | — |
-| `gender` | `Patient.gender` | — |
-| `dob` | `Patient.birthDate` | `YYYY-MM-DD` → `YYYYMMDD` (`normalizeDob`) |
-| `city` | `address[0].city` | — |
-| `phoneNumber` | `telecom[system=phone].value` | — |
-| `nationalId` | `identifier[national-id]` **or** `identifier[bima-insurance-number]` (NID preferred) | — |
-
-`sourceId.facility` = the **server-derived** facility (see §6). `auxId` =
-the Nepal Health ID (falls back to `nationalId`, then `<family>-<dob>`).
-
-> **Important (bug history):** the JeMPI `nationalId` must carry a *real
-> government-issued* identifier (NID or BIMA), **not** the mediator's own Health
-> ID. Feeding the Health ID there made matching silently degrade to
-> demographics-only (`identifiers.js` + `jempiProvider.js` comments; memory
-> `jempi-linking-rules`).
-
-### 4b. Deterministic rules (JeMPI config — `jempi-config/README.md`)
-
-A registration deterministically links to an existing golden if **either**:
-
-1. `eq(national_id)`, **or**
-2. `eq(given_name)` AND `eq(family_name)` AND `eq(dob)` AND `eq(phone_number)`
-   AND `eq(gender)`.
-
-Rule 2 is deliberately strict (vs stock JeMPI's `eq(name)+eq(phone)`) because the
-phone is very often the placeholder `9800000000` — name+placeholder-phone would
-falsely auto-merge strangers. When both records carry the placeholder,
-`eq(phone_number)` is trivially true and rule 2 reduces to name+dob+gender.
-
-National ID is **optional** — JeMPI skips a rule clause whose field is blank on
-the incoming record, so a patient with no NID still links via name/dob/phone.
-
-### 4c. `crRegister` outcomes (`registerInteraction()`)
-
-| JeMPI response | Meaning | Mediator action |
-|---|---|---|
-| body has `linkInfo.goldenUID` / `goldenUID` | new golden or probabilistic link | use that UID; call `crCandidates` to read back the golden's stored `auxId` (Health ID) for consistent reuse |
-| 200 with `exists: [...]` | deterministic dup (some versions) | `crCandidates` to resolve the golden UID + `auxId` |
-| HTTP 409 with `exists: [...]`, no `goldenUID` | deterministic dup | `crCandidates`; if it still yields no UID → hard error `"deterministic dup could not be resolved to a golden UID"` |
-| no UID, no `exists` | failure | `{ ok:false }` → mediator returns 502 |
-
-`crCandidates` is a consistent Dgraph read (unlike a lagging HAPI search), which
-is why it — not a HAPI query — resolves the reused Health ID
-(`patientIdentity.js` comment).
-
-### 4d. Re-registration (dedup proof)
-
-Re-POST the same demographics (optionally from a different hospital token): the
-response carries the **same** Health ID and golden UID, no new record
-(`DEMO.md` §7). The golden record's `auxId` = the person's Health ID, read back
-via `crCandidates`.
-
-## 5. Patient lifecycle
-
-```mermaid
-stateDiagram-v2
-    [*] --> Registered: first crRegister → new golden UID, new Health ID
-    Registered --> Registered: re-register same demographics → same golden UID / Health ID (dedup)
-    Registered --> Updated: PUT Patient (conditional update on nepal-health-id) → merged demographics + carried-forward MRNs
-    Registered --> UnderReview: admin scan finds a near-miss duplicate (score ≥ REVIEW_LOW)
-    UnderReview --> Merged: admin resolves "same person" → JeMPI /relink + HAPI reconcile; losing golden deleted, losing Patient retired (active:false, replaced-by)
-    UnderReview --> Dismissed: admin resolves "not the same person" → never re-raised
-    Merged --> MergePartial: JeMPI relinked but HAPI reconcile failed → retryable
-    MergePartial --> Merged: retry (HAPI steps are idempotent)
-    Merged --> [*]
+```json
+{
+  "candidateThreshold": 0.9,
+  "sourceId": { "facility": "3130400222", "patient": "" },
+  "uniqueInteractionData": { "auxDateCreated": "2026-09-29T08:02:31.664Z", "auxId": "RI9408076" },
+  "demographicData": {
+    "givenName": "PRAMILLA", "familyName": "SYNGURUNG", "gender": "female",
+    "dob": "19751102", "city": "", "phoneNumber": "9841800002", "nationalId": ""
+  }
+}
 ```
 
-There is **no split** operation. A wrong merge is effectively irreversible — this
-is why provenance is stamped on every write (`provenance.js`) and why the admin
-scoring is deliberately stricter than stock JeMPI (§6c below).
+**FHIR to JeMPI field mapping**
 
-## 6. Facility attribution (anti-spoofing)
+| JeMPI field | FHIR source |
+| --- | --- |
+| `givenName`, `familyName` | `name` (official, else first) |
+| `gender` | `gender` |
+| `dob` | `birthDate` without dashes |
+| `phoneNumber` | First `telecom` of system `phone` |
+| `city` | `address[0].city` |
+| `nationalId` | National ID (`http://donidcr.gov.np`), else HIB insurance number (`http://hib.gov.np`) |
+| `sourceId.facility` | Authenticated client (NHFR code) |
 
-Source: `mediator/src/providers/jempiProvider.js` `resolveFacility()`,
-`mediator/src/fhir/patientIdentity.js`, `patient.js`.
+### Matching Rules
 
-1. `patient.js` reads `req.headers['x-openhim-clientid']` — **set by OpenHIM
-   after auth, stripped from any inbound copy, not forgeable**.
-2. `resolveFacility(patient, clientId)`:
-   - `clientId` present and in `FACILITY_REGISTRY_JSON` → the mapped NHFR code;
-   - `clientId` present, not in registry → `clientId` itself (it *is* the NHFR
-     code after `onboard-hospital.sh`);
-   - no `clientId` (local scripts, bulk tooling) → payload
-     `managingOrganization`, then `JEMPI_DEFAULT_FACILITY`.
-3. The resolved facility becomes `sourceId.facility` in JeMPI **and** a
-   `source-facility` `meta.tag` on the HAPI resource (`stampProvenance`).
+A new submission joins an existing golden record without scoring when either deterministic rule in the JeMPI link configuration holds:
 
-Result: a hospital is stamped as its own NHFR code regardless of what its payload
-`managingOrganization` claims (`DEMO.md` §8 "Prove the facility lock").
+1. `eq(national_id)`
+2. `eq(given_name) and eq(family_name) and eq(dob) and eq(phone_number) and eq(gender)`
 
-> **Known cosmetic quirk:** on dedup of the same person by two facilities, HAPI's
-> PUT *unions* `meta.tag`, so the merged record ends up with **two**
-> `source-facility` tags. The lock itself still works on every write
-> (`DEMO.md` §9 "Known quirk"). Not fixed.
+Otherwise JeMPI links probabilistically when the best candidate scores at least 0.9, or creates a new golden record.
 
-## 7. Duplicate review & merge (admin-mediator)
+**Verified identity outcomes**
 
-### 7a. Why it exists
+| Case | Result | Evidence |
+| --- | --- | --- |
+| New person | New golden record and Health ID; Patient `201` | 15 |
+| Same visit re-sent | Same Patient; Encounter not duplicated | 16 |
+| Same person, second visit | Same Patient, new Encounter | 17 |
+| Same person at another hospital (same insurance number) | Same golden record and Health ID; Patient keeps both MRNs | 18 |
+| Same national ID re-registered via `/fhir/Patient` | Same Patient id and Health ID (`200`) | 35, 36 |
+| Patient with another hospital's MRN system | Refused (`403`) | 37 |
+| Re-registered under a new hospital patient number (adapter data) | Same Patient with both MRNs | `adapter-raw-run.log` |
 
-JeMPI's own review queue (`POST /notifications`) is **permanently empty** for
-this deployment: the write path uses `crRegister` (deterministic find-or-create),
-which never scores and never emits notifications. The `LINKER_MATCH_THRESHOLD`
-hold band only feeds the async Kafka path (`admin-mediator/README.md`, verified:
-"24 golden records / 24 interactions, `POST /notifications` count 0"). Three
-findings make the workaround possible:
+> Important: JeMPI scores an exact name and phone match with no date of birth or national ID at about 0.6 to 0.7, below the 0.9 link threshold. Each such visit then creates a new golden record. The duplicate review scan (F7) finds these pairs, and an administrator merges them. Send `dob` whenever the source has it.
 
-1. `/relink` does **not** validate `notificationId` — a UUID the mediator
-   generates is accepted and the merge is performed.
-2. `/customSearch/golden` with `distance` finds near-misses (`crCandidates`
-   cannot — it is deterministic-only, even at `candidateThreshold: 0.3`).
-3. `/calculateScores` is 404 here — the mediator scores itself.
+## F7 Duplicate Candidate Scan and Scoring
 
-### 7b. Scan (`admin-mediator/src/services/scanner.js`)
+**Function record F7**
 
-```
-GET /gidsAll  →  page (SCAN_PAGE_SIZE) via POST /expandedGoldenRecords
-  for each golden:
-    POST /customSearch/golden  ($or mirroring the config's probabilistic blocking:
-       match(given,3)&match(family,3) | match(given,3)&match(dob,3)
-       | match(family,3)&match(dob,3) | match(phone,2) | match(national_id,3))
-    for each candidate pair (dedup via pairKey):
-      score = scorePair(demoA, demoB)
-      skip if score === null (nothing comparable)
-      skip if !discriminating (no rare field agreed — name/city/gender only)
-      band = bandFor(score); skip if 'below'
-      upsertTask(...)   # ON CONFLICT keeps DISMISSED/MERGED final
-```
+| Field | Value |
+| --- | --- |
+| Function name | Duplicate candidate scan and scoring |
+| Purpose | Find pairs of golden records that may be the same person and queue them for human review with scored evidence |
+| Actors or users | Data-quality administrator through the administration portal |
+| Preconditions | Admin client `admin-portal` onboarded with role `np-admin-clients`; JeMPI reachable; scoring configuration mounted at `SCORING_CONFIG_PATH` |
+| Inputs | `POST /admin/review/scan` with body `{}` |
+| Processing or behaviour | The seven steps listed after this table |
+| Outputs | Scan counts (`scanned`, `pairsConsidered`, `queued`, `skipped`, `skippedCommonOnly`, `errors`); new `OPEN` review tasks |
+| Business rules | Nothing is merged automatically. A dismissed or merged pair is never re-queued. |
+| Validation rules | `REVIEW_LOW_THRESHOLD` must not exceed `REVIEW_HIGH_THRESHOLD` (start-up check) |
+| Dependencies | JeMPI `/customSearch/golden` and golden record reads; PostgreSQL `identity` |
+| Exceptions | Per-pair errors are reported in `errors` |
+| Related screens | Administration portal: scan and review queue |
+| Related APIs | `POST /admin/review/scan`, `GET /admin/review/tasks`, `GET /admin/review/tasks/{id}` |
+| Status | Implemented and verified (cases 49 to 51) |
 
-### 7c. Scoring (`admin-mediator/src/lib/scoring.js`)
+Processing steps:
 
-Fellegi-Sunter using the **m/u probabilities from the deployed JeMPI link
-config** (`jempi-config/config-reference-link-dp.json`, mounted read-only at
-`/config`). Per field:
+1. **Blocking.** For every golden record, find candidates with JeMPI's `/customSearch/golden`, mirroring the configured probabilistic blocking rule (given and family name, given name and date of birth, family name and date of birth, phone, or national ID).
+2. **Scoring.** Fellegi-Sunter with the m and u probabilities from the deployed JeMPI configuration (`jempi-config/config-reference-link-dp.json`, mounted read-only). Per field, agreement adds `log2(m/u)` and disagreement adds `log2((1-m)/(1-u))`. The total is normalised over the fields actually compared.
+3. **Comparison.** `dob`, `national_id` and `phone_number` compare exactly; names, gender and city use Jaro-Winkler (agreement at 0.92 or above).
+4. **Missing values** on either side are skipped, not scored as disagreement. Placeholder phones (`9800000000`, `0000000000`, `9999999999`) count as missing.
+5. **Discriminating field.** A pair must agree on at least one of `dob`, `national_id`, `phone_number`; pairs agreeing only on common fields are skipped (`skippedCommonOnly`).
+6. **Bands.** The score places the pair in a band ("Review score bands").
 
-- agree → `weight = log2(m/u)`; disagree → `weight = log2((1-m)/(1-u))`.
-- Score normalised min-max over **only the fields that were comparable**, so the
-  0.65–0.75 hold band means something on sparse records.
+**Review score bands**
 
-Two rules that matter:
+| Score | Band | Queued |
+| --- | --- | --- |
+| Below 0.65 | Below threshold | No |
+| 0.65 to below 0.75 | `possible` | Yes |
+| 0.75 and above | `likely` | Yes |
 
-- **Blank on either side → skipped, not scored as disagreement.** Most records
-  have an empty `national_id`; counting it against every pair sinks real
-  duplicates.
-- **Placeholder phone (`9800000000`, `PLACEHOLDER_PHONES`) counts as blank.**
-  Phone `u = 4e-07` → an agreement is ~21 bits, more than every other field
-  combined; two strangers sharing the placeholder would otherwise look like a
-  near-certain match.
+**Verified scoring results**
 
-**`EXACT_MATCH_FIELDS` (`dob`, `national_id`, `phone_number`) — deliberate
-deviation from the JeMPI config**, which specifies Jaro-Winkler for every field.
-`dob 19900101` vs `19900102` scores JW 0.95 (> the 0.92 agreement level) → a full
-+14-bit agreement → twins/siblings present as near-certain duplicates.
-`national_id` one digit apart scores JW 0.97, +22 bits, saturating the score
-alone. Dates and ID numbers have no edit-distance semantics for identity, so they
-are compared **exactly** — stricter than stock JeMPI, which is correct because
-merge ships **without split**.
+| Pair | Score | Band | Decision |
+| --- | --- | --- | --- |
+| PRAMILA and PRAMILLA SYNGURUNG, same date of birth and phone, two hospitals | 1.0 (55.0 bits) | `likely` | Merged (case 54) |
+| KIRAN SYNRAI twice, same date of birth, different phone | 0.66 | `possible` | Dismissed (case 57) |
 
-`bandFor()`: `>= REVIEW_HIGH_THRESHOLD` → `likely`; `>= REVIEW_LOW_THRESHOLD` →
-`possible`; else `below`. **Nothing auto-merges** — a human resolves every pair.
+**Scoring configuration (identity mediator environment)**
 
-### 7d. Merge (`admin-mediator/src/services/mergeService.js`)
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `REVIEW_LOW_THRESHOLD` | `0.65` | Score at or above this is queued |
+| `REVIEW_HIGH_THRESHOLD` | `0.75` | Score at or above this is labelled `likely` |
+| `PLACEHOLDER_PHONES` | `9800000000,0000000000,9999999999` (shipped example) | Phone values treated as blank |
+| `EXACT_MATCH_FIELDS` | `dob,national_id,phone_number` | Fields compared with exact equality |
+| `DISCRIMINATING_FIELDS` | `dob,national_id,phone_number` | A pair must agree on at least one |
+| `SCAN_ON_BOOT` | `false` | Run a scan at start-up |
+| `SCAN_PAGE_SIZE` | `50` | Golden records per page |
 
-**JeMPI first, then HAPI** — JeMPI is the identity source of truth; a JeMPI-only
-success with HAPI failure is a knowable, retryable `MERGE_PARTIAL` with identity
-already correct. The reverse order would leave JeMPI issuing a golden UID HAPI
-already retired.
+## F8 Duplicate Merge
 
-```
-mergeGoldenRecords({ survivorUid, loserUid, score }):
-  read survivor + loser Health IDs (auxId) FIRST  # JeMPI deletes the losing golden
-                                                  # once its last interaction leaves,
-                                                  # taking its auxId with it
-  JeMPI: for each of the loser's interactions → POST /relink onto the survivor
-         (loser absent on retry = already merged, treated as success)
-  HAPI reconcile:
-    2a. move MERGE_REFERENCING_TYPES (Encounter/Observation/DocumentReference/...)
-        from Patient/<loserHealthId> to Patient/<survivorHealthId>
-        (walk the whole resource, repoint every reference == Patient/<loser>)
-    2b. copy the loser's FOREIGN identifiers (other facilities' MRNs) to the survivor
-        (NOT nepal-health-id, NOT jempi-golden-uid — that would break the 1:1
-         invariant and leave a dangling pointer)
-    2c. survivor.link += {replaces → loser};  PUT survivor
-    2d. loser.active = false;  loser.link += {replaced-by → survivor};  PUT loser
-        (the retired Patient is KEPT — it is the only thing left that resolves the
-         old Health ID; replaced-by is the FHIR-standard forward)
-  status: MERGED | MERGE_PARTIAL (JeMPI ok, HAPI not) | FAILED | INVALID
-```
+**Function record F8**
 
-`review_tasks` is updated: `MERGED` / `MERGE_PARTIAL` / `DISMISSED`, with
-`resolved_by` = the forwarded `X-Admin-User`. After a merge,
-`purgeOpenTasksForGolden(loserUid)` drops other OPEN pairs naming the dead
-golden. `claimOpenTask` prevents two admins merging the same pair.
+| Field | Value |
+| --- | --- |
+| Function name | Duplicate merge |
+| Purpose | Combine two golden records into one identity and one clinical history |
+| Actors or users | Data-quality administrator through the administration portal |
+| Preconditions | Task in status `OPEN` or `MERGE_PARTIAL`; administrator has reviewed the evidence |
+| Inputs | `POST /admin/review/tasks/{id}/merge` with `{"survivorUid": "<golden UID>"}` |
+| Processing or behaviour | The steps listed after this table |
+| Outputs | Task `MERGED` with resolution (loser and survivor UIDs, retired and surviving Health IDs, relinked interactions, moved resources); stale open tasks purged |
+| Business rules | JeMPI is updated first because it is the identity source of truth. The survivor keeps exactly one Health ID; the loser's Health ID is retired in the register with `replaced_by` and never reissued. The retired Patient is kept so the old Health ID still resolves. Two administrators cannot merge or dismiss the same pair: the task is held under a row lock (`SELECT … FOR UPDATE NOWAIT`) until the result is committed, and a second request is refused with `409`. The administrator is recorded from the required `X-Admin-User` header (`^[A-Za-z0-9._@-]{1,128}$`, set by the portal BFF from its session) as `resolved_by`. |
+| Validation rules | `survivorUid` must be one of the task's two golden UIDs; `X-Admin-User` is required |
+| Dependencies | JeMPI `/relink`; HAPI (with the identity mediator's own client token); PostgreSQL `identity` |
+| Exceptions | `400` invalid survivor, missing `X-Admin-User`, or failure before any change (`FAILED`); `404` unknown task; `409` already resolved or being resolved by another administrator; `500` `MERGE_PARTIAL` (retry completes it) |
+| Related screens | Administration portal: task detail, merge confirmation |
+| Related APIs | `POST /admin/review/tasks/{id}/merge`, `GET /admin/review/golden/{gid}/audit` |
+| Status | Implemented and verified (cases 52 to 56; the lock is covered by the identity mediator's concurrency test against PostgreSQL) |
 
-### 7e. Endpoints
+Merge steps:
 
-| Method | Path | Body | Effect |
-|---|---|---|---|
-| GET | `/admin/review/tasks?status=OPEN` | — | queue + counts + thresholds + scoring fields |
-| GET | `/admin/review/tasks/:id` | — | pair detail: scored evidence + HAPI context (encounter counts per side) |
-| POST | `/admin/review/tasks/:id/merge` | `{ survivorUid }` | JeMPI + HAPI merge |
-| POST | `/admin/review/tasks/:id/dismiss` | `{ reason }` | mark "not the same person" |
-| POST | `/admin/review/scan` | — | sweep for duplicates |
-| GET | `/admin/review/golden/:gid/audit` | — | JeMPI audit trail for a golden |
+1. Read both golden records' Health IDs before anything changes (JeMPI deletes the losing golden record once it is empty).
+2. **JeMPI:** `/relink` each of the loser's interactions to the survivor. The audit trail records `update GoldenID: old(<loser>) new(<survivor>)`.
+3. **HAPI:** find both Patients by Health ID, then repoint Encounter, Observation, DocumentReference, Condition and Procedure references to the survivor; copy the loser's other-hospital MRNs to the survivor (the Health ID and golden UID are not copied); add `link: replaces` on the survivor; set `active: false` and `link: replaced-by` on the loser. Both Patients are written with `If-Match`, so a concurrent change stops the step instead of being overwritten. After the loser is retired, the clinical-record move runs once more, so records written during the merge also reach the survivor. Later writes that name the retired Patient are rewritten to the survivor by HAPI (F6).
+4. **Register:** the loser's Health ID becomes `retired` with `replaced_by` set to the survivor's ID.
+5. If HAPI fails after JeMPI has changed, the task becomes `MERGE_PARTIAL` (HTTP 500). Retrying completes it; a retry finds the loser through its `jempi-golden-uid` when JeMPI no longer knows the golden record.
 
-The admin UI (`../../admin_portal`) is **not in this repo**.
+![Duplicate detection and merge process (DFD Level 2, process 5.0)](diagrams/duplicate-merge-flow.png)
 
-## 8. Deploying the JeMPI linker config (on the JeMPI host)
+*Duplicate detection and merge process (DFD Level 2, process 5.0)*
 
-From `jempi-config/README.md`:
+> Note: "Duplicate detection and merge process (DFD Level 2, process 5.0)" is rendered from `docs/diagrams/duplicate-merge-flow.mmd`. Its step labels agree with the steps above. It was updated for the identity mediator; the current sources are listed in "Source locations (repository `openhim` unless stated)".
 
-1. `cp config-reference-link-dp.json config-reference-link-dp.json.bak` then copy
-   this repo's `jempi-config/config-reference-link-dp.json` over it in JeMPI's
-   `data-config` dir.
-2. `./use.sh config-reference-link-dp.json` (recreates the `config.json` /
-   `config-api.json` symlinks).
-3. Set `LINKER_MATCH_THRESHOLD=0.75`, `LINKER_MATCH_THRESHOLD_MARGIN=0.10` on the
-   **linker** service (stock is `0.65`/`0.1`), then redeploy the linker.
-4. **Regenerate the Dgraph schema** — the config adds a `dob` index; a plain
-   linker restart does **not** apply it, and `eq(dob)` / `match(dob,3)` would
-   fail. With an empty DB the clean path is to tear the JeMPI stack down and
-   bring it back up so the bootstrapper re-applies the schema from
-   `config-api.json`.
+> Warning: There is no automated split. A wrong merge must be corrected by hand, which is why every merge requires review and an explicit confirmation.
 
-Verify:
+The merge result (case 54) lists the moved resources and the retired and surviving Health IDs.
 
-```bash
-BASE=http://10.8.0.1:50000/JeMPI
-curl -s $BASE/configuration | jq '.rules.link'    # 2 deterministic clauses + dob (not city) in probabilistic
-curl -s $BASE/configuration | jq '.demographicFields[] | select(.fieldName=="dob")'  # now indexed
-curl -s $BASE/countRecords | jq
-```
+## F9 Dismissal and Audit Trail
 
-## 9. Data validation & error handling on the write path
+**Function record F9**
 
-| Failure | Where | Response to caller |
-|---|---|---|
-| JeMPI unreachable / timeout | `registerInteraction` catch | `502` + OperationOutcome `JeMPI register failed: <msg>` |
-| JeMPI returns no golden UID and no `exists` | `resolvePatientIdentity` | `502` `no goldenUid returned` |
-| deterministic dup unresolvable | `registerInteraction` | `502` `deterministic dup could not be resolved to a golden UID` |
-| HAPI conditional update fails | `patient.js` catch | `502` `HAPI write failed (<status>): <body slice>` |
-| HAPI read-before-merge fails | `patientIdentity.js` | logged `warn`, proceeds (non-fatal) |
+| Field | Value |
+| --- | --- |
+| Function name | Dismissal and audit trail |
+| Purpose | Record that a queued pair is two different people; show JeMPI's history for a golden record |
+| Actors or users | Data-quality administrator |
+| Preconditions | Task in status `OPEN` (dismiss); `X-Admin-User` header |
+| Inputs | `POST /admin/review/tasks/{id}/dismiss` with `{"reason": "<text>"}`; `GET /admin/review/golden/{gid}/audit` |
+| Processing or behaviour | Dismiss locks the task, sets it to `DISMISSED`, and stores the reason and the administrator; audit reads JeMPI's audit entries for the golden record |
+| Outputs | Task `DISMISSED`; list of audit entries with interaction, golden ID, entry text, score, linking rule and timestamp |
+| Business rules | A dismissed pair is never re-queued by later scans |
+| Exceptions | `400` missing `X-Admin-User`; `404` unknown task; `409` already resolved or being resolved by another administrator |
+| Related APIs | `POST /admin/review/tasks/{id}/dismiss`, `GET /admin/review/golden/{gid}/audit` |
+| Status | Implemented and verified (cases 56, 57) |
 
-Every downstream call is recorded as an orchestration on the OpenHIM transaction
-regardless of success (`orch()` in each provider).
+## Step 3a: Connect to JeMPI over WireGuard
+
+JeMPI's API has no authentication or TLS of its own, so it is reached only through an encrypted WireGuard tunnel between the platform host and the JeMPI host.
+
+1. Install WireGuard on both hosts (`sudo apt-get install -y wireguard`) and generate a key pair on each (`wg genkey | tee private.key | wg pubkey > public.key`).
+2. Configure `wg0` on each host with its own tunnel address (for example `10.60.0.1` on the platform host and `10.60.0.2` on the JeMPI host) and the other host as its only peer. Enable it with `sudo systemctl enable --now wg-quick@wg0`.
+3. On the JeMPI host, accept TCP 50000 only on `wg0` from the platform host's tunnel address, and drop it on every other interface.
+4. Set `JEMPI_BASE_URL=http://10.60.0.2:50000/JeMPI` in `env/identity-mediator.env`.
+
+Verification: `curl http://10.60.0.2:50000/JeMPI/countRecords` returns JSON from the platform host, and the same request to the JeMPI host's public address fails.
+
+## Step 3b: Alternative, JeMPI on the Same Host
+
+For a demonstration or test host, JeMPI can run on the platform host as its own Docker Swarm stack. This is the layout of the verification run of 2 November 2026. JeMPI's own deployment scripts are in the JeMPI repository (`devops/linux/docker`); the platform's link configuration is `jempi-config/config-reference-link-dp.json` ("Applying configuration changes").
+
+1. Initialise Docker Swarm on the host and deploy the JeMPI stack with its low-resource configuration (`conf-env-low-1-pc.template`), using the Nepal link configuration.
+2. Move the Dgraph HTTP port from 8081 to another host port (the verification host used 6081), because HAPI holds 127.0.0.1:8081.
+3. Set `JEMPI_BASE_URL=http://host.docker.internal:50000/JeMPI` in `env/identity-mediator.env`. The Compose file maps `host.docker.internal` to the host gateway for the identity mediator.
+4. Do not publish JeMPI's ports 50000 (API), 3000 (web interface) and 5432 (PostgreSQL) beyond the host: block them in the `DOCKER-USER` chain, because Docker's published ports bypass `ufw`.
+
+Verification: `docker compose exec identity-mediator wget -qO- http://host.docker.internal:50000/JeMPI/countRecords` returns `{"goldenRecords":N,"interactions":M}`, and `docker service ls` shows every `jempi_*` service at `1/1`.
+
+> Warning: JeMPI's API has no authentication. A co-located JeMPI whose port 50000 is reachable from the network exposes every golden record.

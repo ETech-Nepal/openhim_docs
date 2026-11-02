@@ -1,218 +1,76 @@
-# 10 — Database
+# 10. Databases
 
-Four datastores. Only three are in this compose stack; JeMPI's Dgraph is
-external.
+## Data Architecture
 
-| # | Engine | Container | DB / namespace | Owner | In this repo |
-|---|---|---|---|---|---|
-| 1 | PostgreSQL 16 | `hapi-db` | `hapi` | HAPI FHIR (JPA/Hibernate) | yes |
-| 2 | PostgreSQL 16 | `hapi-db` | `admin_review` | admin-mediator review queue | yes (schema in code) |
-| 3 | MongoDB 4.0 | `mongo-db` | `openhim-development` | OpenHIM Core (clients, channels, transactions, ATNA) | yes |
-| 4 | Dgraph (+ Postgres + Kafka) | JeMPI stack (external VPS) | golden records / interactions | JeMPI | no — config only (`jempi-config/`) |
+### Data Stores
 
----
+**Data stores**
 
-## 1. HAPI FHIR — `hapi` (PostgreSQL)
+| Engine | Container | Database or namespace | Owner |
+| --- | --- | --- | --- |
+| PostgreSQL 16 | `hapi-db` | `hapi` | HAPI FHIR (JPA, Hibernate-managed schema) |
+| PostgreSQL 16 | `hapi-db` | `identity` | Identity mediator: Health ID register and review queue (schema created by the application at start-up) |
+| PostgreSQL 16 | `hapi-db` | `keycloak` | Keycloak (realm `openhie`, clients, keys) |
+| MongoDB 4.0 | `mongo-db` | `openhim-development` | OpenHIM Core (clients, channels, mediators, transactions) |
+| Dgraph with PostgreSQL and Kafka | JeMPI Swarm stack (`jempi_*` services) | Golden records and interactions | JeMPI |
 
-### Provisioning
+### Identity Database Schema
 
-Created automatically by the `postgres:16-alpine` entrypoint from
-`POSTGRES_DB=hapi`, `POSTGRES_USER=admin`, `POSTGRES_PASSWORD=admin`
-(`docker-compose.yml`). HAPI connects via
-`jdbc:postgresql://hapi-db:5432/hapi` (`hapi-config/application.yaml`).
+The application-owned relational schema is the identity mediator's database: the Health ID register `health_ids` and the review queue `review_tasks`, shown in "Identity database entity relationship diagram". The columns `golden_uid`, `golden_a` and `golden_b` are logical references to JeMPI golden records in a different data store; there is no foreign key.
 
-### Schema
+![Identity database entity relationship diagram](diagrams/database-erd.png)
 
-Managed **by HAPI itself** (Hibernate `hbm2ddl`, Flyway disabled:
-`spring.flyway.enabled: false`). There are no migration files in this repo — HAPI
-creates/updates its ~150 tables (`hfj_resource`, `hfj_res_ver`, `hfj_spidx_*`,
-`hfj_forced_id`, `trm_*`, …) on first boot and on version upgrades. Nothing here
-to run manually.
+*Identity database entity relationship diagram*
 
-### Identity-relevant configuration
+Behavioural rules in the repository layer:
 
-| Setting | Value | Why it matters for MPI |
-|---|---|---|
-| `server_id_strategy: uuid` | server-assigned `Resource.id` is a UUID | the Patient's `id` stays opaque |
-| `client_id_strategy: ANY` | accepts client-assigned ids incl. all-numeric | permits `PUT /Patient/{numericHealthId}` if ever used directly; the mediators now use a **conditional update** instead (`mediator/src/fhir/hapiClient.js` `conditionalUpdate`) |
+- A rescan refreshes an `OPEN` pair's score but never resurrects a `DISMISSED` or `MERGED` pair (`INSERT ... ON CONFLICT (pair_key) DO UPDATE ... WHERE status = 'OPEN'`).
+- A merge or dismissal holds a row lock on the task (`SELECT ... WHERE status IN ('OPEN','MERGE_PARTIAL') FOR UPDATE NOWAIT`) until its result is committed, so two administrators cannot resolve the same pair. A crashed request releases the lock with its connection.
+- After a merge, open tasks naming the deleted losing golden record are purged.
 
-### Indexes relevant to patient matching
+### FHIR Profiles and Identifier Systems
 
-HAPI auto-creates a search index (`hfj_spidx_token`) for every searchable token
-parameter, including `Patient.identifier`. The mediator relies on
-`GET /Patient?identifier=<system>|<value>` being fast and exact:
+The platform stores and exchanges data under the NP Core FHIR Implementation Guide 1.0.0 (package `np.core#1.0.0`, canonical `http://fhir.digitalhealth.gov.np/core`, FHIR R4 4.0.1). HAPI loads the package and validates every write against the profiles a resource declares. A non-conforming resource is rejected with `422` and never stored.
 
-- `nepal-health-id|<id>` — the conditional-update key (`patient.js`,
-  `patientIdentity.js`).
-- `jempi-golden-uid|<uid>` — the patient portal's fan-out
-  (`patient-portal-mediator/src/handlers/patientPortal.js`).
-- `bima-insurance-number|<imis>` — demo lookups.
+**NP Core profiles used**
 
-No custom SQL indexes are defined in the repo.
+| Resource | Profile | Produced by |
+| --- | --- | --- |
+| Patient | `…/StructureDefinition/np-core-patient` | Transform mediator (CDRS rows), hospital adapter, any `/fhir` client; written by the identity mediator |
+| Encounter | `…/StructureDefinition/np-core-encounter` | Transform mediator, hospital adapter, `/fhir` clients |
+| Organization (hospital, laboratory) | `…/StructureDefinition/np-core-organization` | `onboard-facility.sh` |
+| Practitioner | `…/StructureDefinition/np-core-practitioner` | Onboarding client, from the national health workforce registry (NHWR) |
+| Observation | `…/StructureDefinition/np-core-body-weight-observation` and the other vital-sign and laboratory profiles | `/fhir` clients |
+| DocumentReference | `…/StructureDefinition/np-core-clinical-documentreference` | `/fhir` clients |
 
-### Backup / restore
+In "Compose profiles", `…` stands for `http://fhir.digitalhealth.gov.np/core`. Hospitals are stored as `np-core-organization`, not `np-core-health-facility`. The facility profile requires five `Organization.type` codings that onboarding does not collect yet.
 
-```bash
-# backup
-docker exec hapi-db pg_dump -U admin -Fc hapi > hapi-$(date +%F).dump
-# restore (into an empty DB)
-docker exec -i hapi-db pg_restore -U admin -d hapi --clean --if-exists < hapi-YYYY-MM-DD.dump
-```
+**Identifier systems**
 
-Volume: `hapi-db-data`. See [21 — Backup & restore](21-backup-restore.md).
+| Identifier | System | Source | Required shape |
+| --- | --- | --- | --- |
+| Nepal Health ID | `http://fhir.digitalhealth.gov.np/core/NamingSystem/nepal-health-id` | NP Core | `use: official`, `type` = `np-core-identifier-type#health-id`. Assigned by the identity mediator only. |
+| Health insurance (HIB) | `http://hib.gov.np` | NP Core | `use: official`, `type` = `np-core-identifier-type#health-insurance-id` |
+| National ID | `http://donidcr.gov.np` | NP Core | `use: official`, `type` = `v2-0203#NI` |
+| Citizenship, passport, SSF | `http://moha.gov.np`, `http://nepalpassport.gov.np`, `http://ssf.gov.np` | NP Core | Per the IG's identifier profiles |
+| Facility (NHFR) | `http://nhfr.digitalhealth.gov.np` | NP Core | `use: official`, `type` = `v2-0203#FI` |
+| Encounter number | `http://nhfr.digitalhealth.gov.np/<facility NHFR code>` | NP Core rule `np-enc-1` | At least one Encounter identifier under the facility's NHFR namespace |
+| Council registration | `http://nmc.org.np`, `http://nnc.org.np`, `http://namc.org.np`, `http://nhpc.org.np`, `http://nepalpharmacycouncil.org.np`, `http://nhwr.digitalhealth.gov.np` | NP Core rule `np-prac-1` | At least one on every Practitioner |
+| Hospital MRN | `http://mohp.gov.np/fhir/NamingSystem/hospital-mrn/<facility NHFR code>` | Platform | Scoped to the facility, so equal MRN values at two hospitals never collide. `type` = `v2-0203#MR`, `assigner` = the hospital. One per facility, all kept. An MRN received with the bare system `…/hospital-mrn` is scoped to the submitting facility by the identity mediator; a conditional reference on the bare system is refused. |
+| Registration number | `http://mohp.gov.np/fhir/NamingSystem/registration-number` | Platform | Secondary Encounter identifier |
+| JeMPI golden record | `http://mohp.gov.np/fhir/NamingSystem/jempi-golden-uid` | Platform | Set by the identity mediator |
+| Source facility (tag) | `http://mohp.gov.np/fhir/NamingSystem/source-facility` | Platform | `meta.tag` on every stored resource; holds the facility that created it, which alone may update it; never changed |
+| Department | `http://mohp.gov.np/fhir/CodeSystem/<NHFR>/department` | Platform | Encounter.type coding for the hospital's own department codes |
 
-### Connection troubleshooting
+### HAPI Configuration Required for NP Core 1.0.0
 
-| Symptom | Check |
-|---|---|
-| `fhir` container `unhealthy` > 2 min | `docker compose logs fhir` — usually "waiting for hapi-db"; `docker compose logs hapi-db` for `pg_isready` |
-| HAPI 500s on write | pool exhaustion (`maximum-pool-size: 10`) — check for stuck mediator retries |
-| `admin-mediator` can't connect | it uses the **same** `hapi-db` container; verify `REVIEW_DB_HOST=hapi-db`, `REVIEW_DB_USER=admin` |
+**Required HAPI settings**
 
----
-
-## 2. admin-mediator review queue — `admin_review` (PostgreSQL)
-
-### Provisioning (automatic)
-
-`admin-mediator/src/db/pool.js`:
-
-1. `ensureDatabase()` connects to the `postgres` database on `hapi-db`, probes
-   `pg_database` for `admin_review`, and `CREATE DATABASE "admin_review"` if
-   absent (Postgres has no `CREATE DATABASE IF NOT EXISTS`; error `42P04` — race
-   — is swallowed).
-2. `migrate()` applies `CREATE TABLE IF NOT EXISTS review_tasks` + two indexes.
-
-Runs on every boot before the server starts (`admin-mediator/src/index.js`
-`start()`). The `hapi-db` volume already exists, so Postgres initdb hooks never
-re-run — this in-app bootstrap is why.
-
-### Schema (`review_tasks`)
-
-Source: `admin-mediator/src/db/pool.js` `SCHEMA`.
-
-| Column | Type | Notes |
-|---|---|---|
-| `id` | `UUID PRIMARY KEY` | `randomUUID()` from the app |
-| `pair_key` | `TEXT NOT NULL UNIQUE` | canonical sorted pair of golden UIDs `"<x>\|<y>"` (`pairKey()` sorts hex numerically) — dedupes a pair regardless of scan direction |
-| `golden_a` | `TEXT NOT NULL` | first golden UID (sorted) |
-| `golden_b` | `TEXT NOT NULL` | second golden UID |
-| `score` | `NUMERIC(6,4) NOT NULL` | normalised 0..1 Fellegi-Sunter score |
-| `band` | `TEXT NOT NULL` | `likely` \| `possible` \| `below` |
-| `status` | `TEXT NOT NULL DEFAULT 'OPEN'` | `OPEN` \| `MERGED` \| `DISMISSED` \| `MERGE_PARTIAL` |
-| `detail` | `JSONB NOT NULL DEFAULT '{}'` | scored field breakdown + demographic snapshots (`a`, `b`) |
-| `resolution` | `JSONB` | survivor/loser, error, timestamp |
-| `resolved_by` | `TEXT` | `X-Admin-User` forwarded by the BFF |
-| `resolved_at` | `TIMESTAMPTZ` | — |
-| `created_at` / `updated_at` | `TIMESTAMPTZ NOT NULL DEFAULT now()` | — |
-
-Indexes: `review_tasks_status_score_idx (status, score DESC)`,
-`review_tasks_goldens_idx (golden_a, golden_b)`.
-
-### Behavioural rules baked into the repo layer (`reviewRepo.js`)
-
-- `upsertTask` — `INSERT ... ON CONFLICT (pair_key) DO UPDATE ... WHERE
-  review_tasks.status = 'OPEN'`: a rescan refreshes an OPEN pair's score but
-  **never resurrects** a `DISMISSED` / `MERGED` pair.
-- `claimOpenTask` — conditional `UPDATE ... WHERE status IN ('OPEN',
-  'MERGE_PARTIAL')`: two admins cannot both merge the same pair (merges are
-  irreversible).
-- `purgeOpenTasksForGolden` — after a merge, deletes OPEN tasks naming the now
-  deleted losing golden.
-
-### ERD
-
-```mermaid
-erDiagram
-    review_tasks {
-        uuid id PK
-        text pair_key UK "sorted goldenA|goldenB"
-        text golden_a "JeMPI golden UID"
-        text golden_b "JeMPI golden UID"
-        numeric score
-        text band
-        text status "OPEN|MERGED|DISMISSED|MERGE_PARTIAL"
-        jsonb detail
-        jsonb resolution
-        text resolved_by
-        timestamptz resolved_at
-        timestamptz created_at
-        timestamptz updated_at
-    }
-    GOLDEN_RECORD_JeMPI }o--|| review_tasks : "golden_a references (logical, cross-store)"
-    GOLDEN_RECORD_JeMPI }o--|| review_tasks : "golden_b references (logical, cross-store)"
-```
-
-`golden_a` / `golden_b` are **logical** references to JeMPI golden records in a
-different datastore — there is no FK. The only physical table is `review_tasks`.
-
-### Backup / restore
-
-```bash
-docker exec hapi-db pg_dump -U admin -Fc admin_review > admin_review-$(date +%F).dump
-docker exec -i hapi-db pg_restore -U admin -d admin_review --clean --if-exists < admin_review-YYYY-MM-DD.dump
-```
-
-Losing this DB loses only the review-queue history; it is rebuilt by re-running
-`POST /admin/review/scan`. Already resolved (DISMISSED/MERGED) decisions are
-**not** recoverable from JeMPI/HAPI — back it up.
-
----
-
-## 3. OpenHIM Core — MongoDB `openhim-development`
-
-### Provisioning
-
-`mongo:4.0`, no auth (`mongo_url: mongodb://mongo-db/openhim-development`). OpenHIM
-creates its own collections: `clients`, `channels`, `mediators`, `transactions`,
-`users`, `roles`, `keystore`, `audits`, etc. No schema files here; OpenHIM owns
-it.
-
-### What lives here
-
-| Collection | Contents | How it's populated |
-|---|---|---|
-| `users` | `root@openhim.org` + password | first boot; password changed via Console (doc 07 §3) |
-| `clients` | one per hospital (NHFR code) + `admin-portal` + `patient-portal` | `create-hip-client.js` / `create-*-client.js` / Console |
-| `channels` | the four mediator channels | mediator `syncChannels()` on every boot |
-| `mediators` | mediator registrations + heartbeat | `registerMediator()` on boot |
-| `transactions` | every routed request + orchestration trail | at request time (the audit log) |
-
-### Backup / restore
-
-```bash
-docker exec mongo-db mongodump --db openhim-development --archive > openhim-$(date +%F).archive
-docker exec -i mongo-db mongorestore --drop --archive < openhim-YYYY-MM-DD.archive
-```
-
-Volume: `mongo-data`. Losing this loses clients/channels/transaction history;
-clients+channels are re-creatable via scripts, transactions are not.
-
----
-
-## 4. JeMPI (Dgraph) — external
-
-Not in this compose. JeMPI stores golden records and interactions in Dgraph
-(graph DB) with its own Postgres + Kafka. The only artefact here is
-`jempi-config/config-reference-link-dp.json` (linker rules + m/u weights).
-
-**Schema change awareness:** the repo's linker config adds a `dob` index
-(`@index(exact,trigram)`) to the Dgraph schema. Applying it requires
-**regenerating the Dgraph schema** on the JeMPI host, not just a linker restart
-(`jempi-config/README.md` "Deploy"). See [11 — MPI](11-mpi-jempi.md) §7.
-
-JeMPI backup/restore is the JeMPI operator's responsibility and out of scope for
-this repo.
-
----
-
-## 5. Connection matrix
-
-| From | To | Address | Auth |
-|---|---|---|---|
-| HAPI | hapi-db | `hapi-db:5432/hapi` | `admin`/`admin` |
-| admin-mediator | hapi-db | `hapi-db:5432/{postgres,admin_review}` | `admin`/`admin` |
-| OpenHIM Core | mongo-db | `mongodb://mongo-db/openhim-development` | none |
-| mediator / admin-mediator | JeMPI | `${JEMPI_BASE_URL}` | none (`:50000`); Keycloak (`:50001`, not wired) |
-| all mediators | HAPI | `http://fhir:8080/fhir` | none (network isolation) |
-| all mediators | OpenHIM API | `https://openhim-core:8080` | OpenHIM root user (`openhim-mediator-utils` salted token) |
+| Setting | Reason |
+| --- | --- |
+| `implementationguides.np_core.installMode: STORE_AND_INSTALL` | Stores the IG's CodeSystems and ValueSets as resources. With the default mode they sit only in the package cache. |
+| `spring.jpa.properties.hibernate.search.*` (Lucene, `/home/nonroot/lucene`, volume `hapi-lucene-data`) | The province, district and local-level ValueSets filter `nepal-administrative-location` on its `level` property. HAPI evaluates such filters only from an indexed database; in memory it fails with `HAPI-3004`. |
+| `validation.requests_enabled: true` | Enforces the declared profiles on every write |
+| `reuse_cached_search_results_millis: 0` | The identity mediator searches by identifier right after writing and relies on a fresh result for the version check |
+| `custom-interceptor-classes: np.openhie.hapi.AccessInterceptor`, `max_page_size: 100` | Loads the access-rules module; caps search pages |
+| `NP_AUTH_ISSUER`, `NP_AUTH_JWKS_URI`, `NP_IDENTITY_CLIENT_ID` (environment) | The realm whose tokens HAPI accepts, and the identity mediator's client |

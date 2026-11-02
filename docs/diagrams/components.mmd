@@ -1,0 +1,20 @@
+flowchart LR
+  subgraph Hospital or laboratory
+    EMR[(EMR / CDRS export)] --> ADP[Hospital-side adapter<br/>FHIR_mediator]
+  end
+  ADP -- "1 token (private_key_jwt + DPoP)" --> KC[Keycloak<br/>realm openhie<br/>SMART scopes]
+  ADP -- "2 HTTPS + DPoP-bound token" --> HIM
+  BFF1[Admin portal BFF] --> HIM
+  subgraph Central platform
+    HIM[OpenHIM Core<br/>:5000 transactions<br/>:8080 API] -- JWKS --> KC
+    HIM -- "/fhir/Patient, /admin" --> IDM[Identity mediator<br/>:4002]
+    HIM -- "/transform/cdrs,<br/>/fhir Bundle" --> TRM[Transform mediator<br/>:4005]
+    HIM -- "/fhir reads and<br/>other writes" --> HAPI
+    TRM -- Patients --> IDM
+    TRM -- "clinical entries<br/>(client token)" --> HAPI
+    IDM --> HAPI[(HAPI FHIR 8.12<br/>+ access rules plugin<br/>NP Core 1.0.0)]
+    IDM --> IDB[(identity DB<br/>health_ids, review_tasks)]
+    HIM --- MDB[(MongoDB)]
+    CON[OpenHIM Console :9000] --> HIM
+  end
+  IDM --> JEMPI[(JeMPI MPI)]

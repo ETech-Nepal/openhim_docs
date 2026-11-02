@@ -1,325 +1,141 @@
-# 05 — VPS Deployment Runbook
+# 05. VPS Deployment Runbook
 
-End to end: a fresh VPS with only an OS installed → a running, HTTPS-fronted
-OpenHIE stack with at least one onboarded hospital and a verified Patient write.
+## Deployment Procedure
 
-This runbook is the Linux equivalent of `SETUP-WINDOWS.md` and expands
-`keycloak/SETUP.md`. Where a step is scripted, the script is named; the manual
-equivalent is in [07 — Manual setup](07-manual-setup.md).
+### Step 1: Prepare the Host (VPS)
 
-Two deployment modes:
+Prerequisites: a fresh VPS with SSH access as a sudo user.
 
-| Mode | Compose profile | Front door | Use |
-|---|---|---|---|
-| **Domain + HTTPS** | `vps` (`caddy`) | `:443` on 4 subdomains of `$DOMAIN` | real deployment |
-| **Raw-IP test** | `vps-ip` (`caddy-ip`) | `:80` HTTP, Keycloak only | short test on a trusted network / VPN |
-| local dev | none | direct host ports | not a VPS |
-
-Run **one** profile at a time — both Caddy services bind port 80.
-
----
-
-## 1. Provision the VPS
-
-- Ubuntu 22.04 LTS or Debian 12, `amd64`, ≥ 4 vCPU / 8 GB RAM / 40 GB SSD
-  (doc 03 §3).
-- A public IPv4 address.
-- (Domain mode) DNS control for a zone you own.
-
-## 2. First SSH access & non-root user
-
-From your workstation:
-
-```bash
-ssh root@<vps-ip>
-```
-
-On the VPS, create an admin user (skip if the provider already made one):
-
-```bash
-adduser deploy
-usermod -aG sudo deploy
-rsync --archive --chown=deploy:deploy ~/.ssh /home/deploy
-```
-
-Reconnect as `deploy` and confirm `sudo -v` works. Everything below is as
-`deploy`.
-
-## 3. Host preparation
-
-Follow [04 — Linux installation](04-linux-installation.md) §1–§7:
-system update, base packages, Docker Engine + Compose v2, add `deploy` to the
-`docker` group, create `/opt/openhie`.
-
-Quick version:
+1. Update the system and install packages:
 
 ```bash
 sudo apt-get update && sudo apt-get -y upgrade
-sudo apt-get install -y ca-certificates curl git jq openssl python3 wireguard ufw
+sudo apt-get install -y ca-certificates curl git jq openssl ufw
 curl -fsSL https://get.docker.com | sh
 sudo systemctl enable --now docker
 sudo usermod -aG docker "$USER" && newgrp docker
-sudo mkdir -p /opt/openhie && sudo chown "$USER:$(id -gn)" /opt/openhie
 ```
 
-## 4. SSH security
-
-Doc 04 §8: disable root login and password auth, `sudo systemctl reload ssh`.
-Verify key login still works from a second terminal before closing the first.
-
-## 5. System updates
-
-Already done in §3. Set up unattended security updates (recommended):
-
-```bash
-sudo apt-get install -y unattended-upgrades
-sudo dpkg-reconfigure -plow unattended-upgrades
-```
-
-## 6. Firewall & required ports
+2. Configure the firewall for domain mode:
 
 ```bash
 sudo ufw default deny incoming
 sudo ufw default allow outgoing
 sudo ufw allow OpenSSH
-```
-
-### Domain mode (`vps`)
-
-```bash
 sudo ufw allow 80/tcp     # ACME HTTP-01 + HTTPS redirect
 sudo ufw allow 443/tcp    # Caddy
 sudo ufw enable
 ```
 
-**Do not** open 5000/8080/9000. Compose still publishes them on all interfaces;
-`ufw` is what keeps them off the internet (`SETUP-WINDOWS.md` §10g). Their public
-equivalents are `openhim.`, `api.`, `console.<domain>` on 443.
+> Warning: Do not open port 5000 in domain mode; clients use `https://openhim.<DOMAIN>` through Caddy. Ports 5001, 8080, 8081, 8083 and 9000 are bound to loopback and are not reachable from the network. Never open 5432, 27017 or any mediator port.
 
-### Raw-IP test mode (`vps-ip`)
+Expected result: `sudo ufw status` shows only 22, 80 and 443 open.
 
-```bash
-sudo ufw allow 80/tcp                       # Keycloak via caddy-ip
-sudo ufw allow from <admin-ip> to any port 5000 proto tcp   # OpenHIM tx (self-signed)
-sudo ufw allow from <admin-ip> to any port 8080 proto tcp   # OpenHIM API
-sudo ufw allow from <admin-ip> to any port 9000 proto tcp   # Console
-sudo ufw allow <wg-port>/udp                # WireGuard, if this VPS is a peer
-sudo ufw enable
-```
+### Step 2: Create DNS Records (Domain Mode)
 
-`5001`, `8081`, `8083` are loopback-only in Compose — no rule needed. Never open
-`5432`, `27017`, or mediator ports (`keycloak/SETUP.md` §9).
+Create four A records pointing to the VPS public IP and let them resolve before the first start of the `vps` profile. Caddy requests certificates at start-up; a name that does not resolve fails and may hit Let's Encrypt rate limits.
 
-## 7. Get the code
-
-```bash
-cd /opt
-git clone https://github.com/ETech-Nepal/openhim.git openhie
-cd /opt/openhie
-```
-
-Repo URL from `keycloak/SETUP.md` §0 / `deploy-vps.sh` (`ETech-Nepal/openhim`).
-Older docs reference other org names; this is current.
-
-## 8. Directory structure, permissions, env files
-
-```bash
-for d in mediator admin-mediator patient-portal-mediator fhir-intake-mediator; do
-  cp "$d/.env.example" "$d/.env"
-done
-mkdir -p openhim-config
-[ -f openhim-config/realm-public.pem ] || touch openhim-config/realm-public.pem
-```
-
-Why the empty `realm-public.pem`: `docker-compose.yml` bind-mounts it into
-`openhim-core`. If it does not exist, Docker creates the mount target as a
-**directory**, the entrypoint's `cat` yields nothing, and every JWT fails
-`JWT could not be verified: secret or public key must be provided`
-(`SETUP-WINDOWS.md` §1b). It is overwritten with the real key in §11.
-
-Lock down the env files (they will hold the OpenHIM root password):
-
-```bash
-chmod 600 */.env openhim-config/realm-public.pem
-```
-
-### Root `.env` for compose variable substitution
-
-**Domain mode** — create `/opt/openhie/.env`:
-
-```
-DOMAIN=hie.example.org
-KEYCLOAK_PUBLIC_URL=https://keycloak.hie.example.org
-KEYCLOAK_ISSUER=https://keycloak.hie.example.org/realms/openhie
-```
-
-**Raw-IP mode** — create `/opt/openhie/.env`:
-
-```
-VPS_IP=203.0.113.10
-KEYCLOAK_PUBLIC_URL=http://203.0.113.10
-KEYCLOAK_ISSUER=http://203.0.113.10/realms/openhie
-```
-
-`DOMAIN` must be the bare zone (no scheme, no subdomain). `KEYCLOAK_PUBLIC_URL`
-becomes Keycloak's `KC_HOSTNAME` (the `iss` of every token);
-`KEYCLOAK_ISSUER` becomes OpenHIM's `authentication_jwt_issuer`. They must match
-apart from the `/realms/openhie` suffix, or every transaction 401s
-(`SETUP-WINDOWS.md` §10b).
-
-`deploy-vps.sh` writes these lines for you (§ automated setup, doc 06).
-
-## 9. Reach JeMPI
-
-The `mediator` and `admin-mediator` need `JEMPI_BASE_URL` in their `.env`. Pick one:
-
-### Option A — public port (simplest; test data only)
-
-```bash
-sed -i 's#^JEMPI_BASE_URL=.*#JEMPI_BASE_URL=http://202.51.71.81:50000/JeMPI#' \
-  mediator/.env admin-mediator/.env
-curl http://202.51.71.81:50000/JeMPI/countRecords     # must return JSON
-```
-
-Traffic is unencrypted and JeMPI has no TLS/auth of its own — restrict `:50000`
-to this VPS's IP on the JeMPI host firewall (`keycloak/SETUP.md` §3 Option A,
-`SETUP-WINDOWS.md` §4).
-
-### Option B — WireGuard tunnel (keeps the default `10.8.0.1`)
-
-```bash
-sudo cp <your-wg0.conf> /etc/wireguard/wg0.conf   # AllowedIPs must include 10.8.0.0/24
-sudo wg-quick up wg0
-sudo systemctl enable wg-quick@wg0
-curl http://10.8.0.1:50000/JeMPI/countRecords              # from host
-docker exec mediator wget -qO- http://10.8.0.1:50000/JeMPI/countRecords  # from container (after §10)
-```
-
-If the host works but the container hangs:
-
-```bash
-sudo iptables -t nat -A POSTROUTING -s 172.16.0.0/12 -o wg0 -j MASQUERADE
-sudo sysctl -w net.ipv4.ip_forward=1
-```
-
-(Persist the iptables rule with `iptables-persistent` or a systemd unit.)
-
-## 10. DNS (domain mode only)
-
-Create **four A records**, all pointing at the VPS public IP, and let them
-resolve **before** the first `--profile vps up` (Caddy requests certs on boot;
-a name that does not resolve fails ACME and hits Let's Encrypt rate limits —
-`SETUP-WINDOWS.md` §10a):
+**DNS records**
 
 | Record | Proxies to (internal) | Purpose |
-|---|---|---|
-| `keycloak.<DOMAIN>` | `keycloak:8080` | token endpoint + admin console |
-| `openhim.<DOMAIN>` | `openhim-core:5001` | client traffic: `/fhir`, `/ingest` |
-| `api.<DOMAIN>` | `openhim-core:8080` (self-signed, skipped inside) | Core API for the Console |
-| `console.<DOMAIN>` | `openhim-console:80` | Console UI |
+| --- | --- | --- |
+| `keycloak.<DOMAIN>` | `keycloak:8080` | Token and JWKS endpoints; paths under `/admin` answer `404`, so the administration console is not published |
+| `openhim.<DOMAIN>` | `openhim-core:5001` | Client traffic: `/fhir`, `/transform/cdrs`, `/admin` |
+| `api.<DOMAIN>` | `openhim-core:8080` | Core API for the Console |
+| `console.<DOMAIN>` | `openhim-console:80` | Console user interface |
 
-Verify: `dig +short keycloak.<DOMAIN> openhim.<DOMAIN> api.<DOMAIN> console.<DOMAIN>`.
+Verification: `dig +short keycloak.<DOMAIN> openhim.<DOMAIN> api.<DOMAIN> console.<DOMAIN>` returns the VPS IP for all four names.
 
-Source: `Caddyfile`.
-
-## 11. Start the stack
-
-### Change default secrets first (domain mode — public admin surfaces)
-
-- `KC_BOOTSTRAP_ADMIN_PASSWORD` in `docker-compose.yml` (ships `admin`).
-- HAPI DB / Mongo credentials in `docker-compose.yml` (ship `admin`/`admin`) —
-  recommended for production.
-
-### Bring it up
-
-Domain mode:
+### Step 3: Obtain and Configure the Stack
 
 ```bash
-cd /opt/openhie
-docker compose --profile vps up -d --build
+git clone https://github.com/ETech-Nepal/openhim_single.git openhie_stack
+cd openhie_stack
+cp .env.example .env
+for file in env/*.env.example; do cp "$file" "${file%.example}"; done
+```
+
+Edit the files as follows:
+
+1. `.env`: local defaults work on one machine. For a domain deployment set `DOMAIN`, set `KEYCLOAK_PUBLIC_URL` and `KEYCLOAK_ISSUER` to the public HTTPS URLs (`https://keycloak.<DOMAIN>` and `https://keycloak.<DOMAIN>/realms/openhie`), and set `PUBLIC_BASE_URL` to `https://openhim.<DOMAIN>`.
+2. `.env`: set `HAPI_DB_PASSWORD`, `KEYCLOAK_DB_PASSWORD`, `KEYCLOAK_ADMIN_PASSWORD`, `IDENTITY_DB_PASSWORD` and `OPENHIM_SESSION_KEY` to strong, distinct values (`openssl rand -base64 32`), and `OPENHIE_IMAGE_TAG` to the release commit.
+3. `env/identity-mediator.env`: set `JEMPI_BASE_URL` to JeMPI's tunnel address, or to `http://host.docker.internal:50000/JeMPI` for a co-located JeMPI. `OPENHIM_PASSWORD` is set in "Step 5: First OpenHIM Login and Mediator User".
+4. Restrict the files: `chmod 600 .env env/*.env`.
+
+On a fresh `hapi-db-data` volume, PostgreSQL runs `hapi-db/init/10-roles.sh` at first start. It creates the roles `keycloak` and `identity`, each owning its own database, and revokes `CONNECT` on database `hapi` from other roles. On an existing volume, run the same script once:
+
+```bash
+docker compose up -d hapi-db
+docker compose exec -T hapi-db \
+  sh /docker-entrypoint-initdb.d/10-roles.sh
+```
+
+### Step 3a: Connect to JeMPI over WireGuard
+
+JeMPI's API has no authentication or TLS of its own, so it is reached only through an encrypted WireGuard tunnel between the platform host and the JeMPI host.
+
+1. Install WireGuard on both hosts (`sudo apt-get install -y wireguard`) and generate a key pair on each (`wg genkey | tee private.key | wg pubkey > public.key`).
+2. Configure `wg0` on each host with its own tunnel address (for example `10.60.0.1` on the platform host and `10.60.0.2` on the JeMPI host) and the other host as its only peer. Enable it with `sudo systemctl enable --now wg-quick@wg0`.
+3. On the JeMPI host, accept TCP 50000 only on `wg0` from the platform host's tunnel address, and drop it on every other interface.
+4. Set `JEMPI_BASE_URL=http://10.60.0.2:50000/JeMPI` in `env/identity-mediator.env`.
+
+Verification: `curl http://10.60.0.2:50000/JeMPI/countRecords` returns JSON from the platform host, and the same request to the JeMPI host's public address fails.
+
+### Step 3b: Alternative, JeMPI on the Same Host
+
+For a demonstration or test host, JeMPI can run on the platform host as its own Docker Swarm stack. This is the layout of the verification run of 2 November 2026. JeMPI's own deployment scripts are in the JeMPI repository (`devops/linux/docker`); the platform's link configuration is `jempi-config/config-reference-link-dp.json` ("Applying configuration changes").
+
+1. Initialise Docker Swarm on the host and deploy the JeMPI stack with its low-resource configuration (`conf-env-low-1-pc.template`), using the Nepal link configuration.
+2. Move the Dgraph HTTP port from 8081 to another host port (the verification host used 6081), because HAPI holds 127.0.0.1:8081.
+3. Set `JEMPI_BASE_URL=http://host.docker.internal:50000/JeMPI` in `env/identity-mediator.env`. The Compose file maps `host.docker.internal` to the host gateway for the identity mediator.
+4. Do not publish JeMPI's ports 50000 (API), 3000 (web interface) and 5432 (PostgreSQL) beyond the host: block them in the `DOCKER-USER` chain, because Docker's published ports bypass `ufw`.
+
+Verification: `docker compose exec identity-mediator wget -qO- http://host.docker.internal:50000/JeMPI/countRecords` returns `{"goldenRecords":N,"interactions":M}`, and `docker service ls` shows every `jempi_*` service at `1/1`.
+
+> Warning: JeMPI's API has no authentication. A co-located JeMPI whose port 50000 is reachable from the network exposes every golden record.
+
+### Step 4: Start the Platform Services
+
+The order of steps 4 to 9 matters: the identity mediator needs its own Keycloak client key before it starts, and HAPI accepts no write without a token, so the operators' onboarding client exists before any facility is onboarded. The mediators are started last, in "Step 9: Start the Mediators".
+
+```bash
+docker compose pull
+docker compose config --quiet
+docker compose up -d hapi-db mongo-db keycloak openhim-core openhim-console fhir
+docker compose --profile vps up -d caddy   # domain mode
 docker compose ps
-docker compose logs -f caddy      # watch: "certificate obtained successfully" per name
 ```
 
-Raw-IP mode:
+Expected result: the listed services are `Up`; `hapi-db`, `keycloak`, `openhim-core` and `openhim-console` report `healthy`. The `fhir` image is distroless and has no container health check; HAPI is ready when `/fhir/metadata` answers, about 30 to 60 seconds after start. In domain mode, `docker compose logs -f caddy` shows a certificate obtained for each subdomain.
+
+Health checks:
 
 ```bash
-docker compose --profile vps-ip up -d --build
-docker compose ps
+curl -kfsS https://localhost:8080/heartbeat
+curl -fsS http://localhost:8081/fhir/metadata
 ```
 
-Local-style (no Caddy — only if this is not really a VPS):
+### Step 5: First OpenHIM Login and Mediator User
 
-```bash
-docker compose up -d
-```
+1. Open the OpenHIM Console (`http://<host>:9000`, or `https://console.<DOMAIN>`). If the browser refuses the Console's API calls, first open `https://<host>:8080/heartbeat` (or `https://api.<DOMAIN>/heartbeat`) and accept the certificate.
+2. Sign in as `root@openhim.org` with the OpenHIM initial password documented in the single-stack README.
+3. Change the root password in the Console. Change passwords there, not with a plain `PUT /users` API call: the mediators log in with OpenHIM's token scheme, and only the Console updates that password hash too. The root password is used only by operators and the onboarding scripts.
+4. Create the role `mediator-registration` (mediator registration, heartbeats, creating and updating channels, nothing else): `./scripts/create-mediator-role.sh`.
+5. In **Users**, create `mediators@openhim.local` with that role and a strong password.
+6. Put that password in `OPENHIM_PASSWORD` in `env/identity-mediator.env` and `env/transform-mediator.env`. The templates already set `OPENHIM_USERNAME=mediators@openhim.local`.
 
-Expect running: `hapi-db`, `mongo-db`, `openhim-core`, `openhim-console`, `fhir`,
-`keycloak`, `mediator`, `admin-mediator`, `patient-portal-mediator`,
-`fhir-intake-mediator` (+ `caddy` or `caddy-ip` for a profile).
-`fhir` shows `unhealthy` for ~30–60 s while HAPI boots — normal (`DEMO.md` §1).
-Mediators **crash-loop** until §12 and §13 are done — expected
-(`keycloak/SETUP.md` §1).
+![OpenHIM Console sign-in page](screenshots/openhim-console-login.png)
 
-> **Never `docker compose down`.** It can wipe Keycloak's H2 realm. Use
-> `docker compose stop` / `start` (add `--profile vps` if you used it).
-> Source: `DEMO.md` warning block.
+*OpenHIM Console sign-in page*
 
-## 12. OpenHIM first login & password propagation
+### Step 6: Console API Address (Domain Mode)
 
-1. Domain mode: browse `https://console.<DOMAIN>`. Local/raw-IP:
-   `http://<host>:9000`. First accept the self-signed cert at
-   `https://<host>:8080/heartbeat` (or `https://api.<DOMAIN>/heartbeat`).
-2. Log in `root@openhim.org` / `openhim-password`. Set a new password. Record it.
-3. Propagate to the four mediators:
-
-```bash
-NEWPW='<the-password-you-set>'
-for d in mediator admin-mediator patient-portal-mediator fhir-intake-mediator; do
-  sed -i "s/^OPENHIM_PASSWORD=.*/OPENHIM_PASSWORD=${NEWPW}/" "$d/.env"
-done
-docker compose up -d --force-recreate mediator admin-mediator patient-portal-mediator fhir-intake-mediator
-```
-
-`restart` does **not** reload `.env` — use `up -d --force-recreate`
-(`keycloak/SETUP.md` §2c). Console → **Mediators**: all four green.
-
-## 13. Keycloak realm
-
-```bash
-curl -fsS http://localhost:8083/realms/openhie/.well-known/openid-configuration | jq .issuer
-```
-
-Non-empty issuer → realm exists (auto-imported from `keycloak/realm-export.json`
-by `--import-realm`), skip to §14. Otherwise:
-
-```bash
-./keycloak/setup.sh        # creates realm openhie + demo-client + demo/demo123
-```
-
-## 14. Realm public key into OpenHIM
-
-```bash
-./keycloak/extract-realm-pubkey.sh                 # writes openhim-config/realm-public.pem
-docker compose up -d --force-recreate openhim-core
-docker compose restart mediator admin-mediator patient-portal-mediator fhir-intake-mediator
-```
-
-OpenHIM verifies JWTs against this **file** at boot, not a live Keycloak call.
-Any realm rebuild rotates the RSA key → re-run this or every token fails
-`JWT could not be verified` (`keycloak/SETUP.md` §5). Force-recreating
-`openhim-core` changes its container IP, hence the mediator restart after.
-
-## 15. Console API address (domain mode only)
-
-The Console calls the Core API from the **user's browser**. Set on the live
-`openhim-console` service (shape is in the commented block in
-`docker-compose.yml`; procedure in `SETUP-WINDOWS.md` §10e):
+The Console calls the Core API from the user's browser, so it must be told the public API host. Set on the `openhim-console` service:
 
 ```yaml
     environment:
       OPENHIM_CONSOLE_PROTOCOL: "https"
-      OPENHIM_CORE_MEDIATOR_HOSTNAME: "api.hie.example.org"
+      OPENHIM_CORE_MEDIATOR_HOSTNAME: "api.<DOMAIN>"
       OPENHIM_MEDIATOR_API_PORT: "443"
 ```
 
@@ -327,81 +143,128 @@ The Console calls the Core API from the **user's browser**. Set on the live
 docker compose --profile vps up -d --force-recreate openhim-console
 ```
 
-## 16. Onboard the first hospital
+Left at defaults, the Console loads but every API call fails, which resembles a login problem.
 
-One command per facility — NHFR code + name:
+### Step 7: Keycloak Realm and Client Administrator
 
-```bash
-./keycloak/onboard-hospital.sh 3130400221 "Bharatpur Hospital"
-```
+Keycloak imports the `openhie` realm from `keycloak/realm-export.json` at first start and keeps it in its PostgreSQL database. OpenHIM and HAPI read signing keys from the realm JWKS endpoint; no key file is needed.
 
-It creates: HAPI `Organization` (identifier = NHFR code), an RSA keypair
-(`keycloak/keys/3130400221.key.pem`), a Keycloak `private_key_jwt` client with a
-protocol mapper forcing the token `sub` to the NHFR code, and an OpenHIM Client
-(`clientID` = NHFR code, role `np-fhir-clients`). It verifies the token `sub` and
-fails at step 4/5 if Keycloak rejects the `sub` override — fallback:
-`FACILITY_REGISTRY_JSON={"<keycloak-uuid>":"<nhfr>"}` in `mediator/.env` +
-`docker compose up -d --force-recreate mediator` (`keycloak/SETUP.md` §6).
+The Keycloak administration console is reachable only on the host (`http://localhost:8083`), or from a workstation through an SSH tunnel ("Service URLs on a local or single host").
 
-Hand `keycloak/keys/<nhfr>.key.pem` to the hospital over a secure channel, then
-delete your copy. `keycloak/keys/` is gitignored.
-
-From an admin machine **outside** the VPS, point the script at the public host:
+Create the Keycloak client administrator `hie-client-admin` (role `realm-management/manage-clients`, not full realm administration), either with the script:
 
 ```bash
-KEYCLOAK_URL=https://keycloak.hie.example.org ./keycloak/onboard-hospital.sh <nhfr> "<name>"
+./scripts/create-realm-client-admin.sh
 ```
 
-## 17. Backend / frontend / MPI deployment
+or manually:
 
-- **Backend (mediators):** already deployed by compose (§11). They self-register
-  their channels with OpenHIM on boot (`syncChannels()` in each
-  `src/openhim.js`). No manual channel creation.
-- **Frontend:** OpenHIM Console (§11). The admin duplicate-review UI
-  (`../../admin_portal`) is **not in this repo** — deploy separately; it talks to
-  the `admin-mediator` through OpenHIM's `/admin` channel.
-- **MPI:** JeMPI is external (§9). Linker config to apply on the JeMPI host is in
-  `jempi-config/` — see [11 — MPI](11-mpi-jempi.md) §7.
-- **admin-mediator DB:** the `admin_review` Postgres database is created
-  automatically at boot (`admin-mediator/src/db/pool.js` `migrate()`).
+1. In Keycloak, select realm **openhie**.
+2. Go to **Users**, **Add user**. Create `hie-client-admin` and enable it.
+3. Open **Credentials** and set a permanent password.
+4. Open **Role mapping**, **Assign role**.
+5. Choose **Filter by clients**, select **realm-management**, check **manage-clients** and assign it. Keep **create-client** if Keycloak also shows it.
 
-## 18. Service management & boot persistence
+The script prompts for both passwords and does not place them in shell history.
 
-Every service has `restart: unless-stopped` (`docker-compose.yml`), and Docker is
-`systemctl enable`d (§3), so the stack comes back after a reboot. Full details:
-[18 — Service management](18-service-management.md).
-
-## 19. Logging, monitoring, health checks
-
-- `docker compose logs -f <service>`; `docker compose ps` shows health.
-- Health endpoints: OpenHIM `https://<host>:8080/heartbeat`; HAPI
-  `http://localhost:8081/fhir/metadata`; each mediator `GET /health` (internal
-  only). See [20 — Logging & monitoring](20-logging-monitoring.md).
-
-## 20. Deployment verification
+Then bring the realm to the configuration the platform expects:
 
 ```bash
-# a. containers
-docker compose ps            # all Up; fhir healthy after ~1 min
-
-# b. auth chain
-TOKEN=$(./keycloak/get-jwt-client-token.sh 3130400221)     # non-empty JWT
-# (domain mode: prefix KEYCLOAK_URL=https://keycloak.<DOMAIN>)
-
-# c. end-to-end Patient write
-curl -k -sS -X POST https://localhost:5000/fhir/Patient \
-  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/fhir+json' \
-  -d '{"resourceType":"Patient","name":[{"family":"SHRESTHA","given":["KAMANA"]}],
-       "gender":"female","birthDate":"2001-06-25",
-       "telecom":[{"system":"phone","value":"9800000000"}]}' | jq '{id, identifier}'
+./scripts/apply-realm-config.sh
 ```
 
-Expected (c): `201`/`200` with an opaque `id` and both `nepal-health-id` and
-`jempi-golden-uid` in `identifier`. Then OpenHIM Console → **Transactions** →
-that request → **orchestrations** shows `JeMPI register` → `HAPI read Patient by
-Health ID` → `PUT HAPI Patient` (`DEMO.md` §6).
+It installs the client policy `dpop-for-all-clients` (executor `dpop-bind-enforcer`), which makes every client's tokens DPoP-bound; creates one client scope for each SMART v2 scope named in `keycloak/client-types.json`; and removes the demo client and user. It is idempotent. Run it after every upgrade, because `--import-realm` never changes a realm that already exists.
 
-Domain mode client traffic goes to `https://openhim.<DOMAIN>/fhir/Patient` with a
-real cert (no `-k`).
+### Step 8: Platform Clients and HAPI Channels
 
-Full acceptance list: [25 — Verification checklist](25-verification-checklist.md).
+Onboard the platform's own clients. Each run prompts for the `hie-client-admin` password and, where an OpenHIM client is created, the OpenHIM root password. Keys are stored in `keys/`.
+
+```bash
+./scripts/onboard-client.sh onboarding "Platform onboarding" onboarding
+./scripts/onboard-client.sh identity-mediator "Identity mediator" identity-mediator
+./scripts/onboard-client.sh admin-portal "Patient Admin Portal" admin-portal
+```
+
+**Platform clients**
+
+| Client | Use |
+| --- | --- |
+| `onboarding` | Operators' client: writes Organizations and Practitioners to HAPI (`system/Organization.crus`, `system/Practitioner.crus`); no OpenHIM client |
+| `identity-mediator` | The identity mediator's own client; the only client HAPI accepts Patient writes from; its key is mounted into the container |
+| `admin-portal` | Administration portal BFF; OpenHIM role `np-admin-clients`. `onboard-client.sh` refuses this type for any other client ID unless `--allow-admin-role` is passed. |
+
+"Keycloak realm openhie, client list after onboarding (verification run)" shows the realm's clients after onboarding, with two synthetic hospitals and one laboratory from the verification run.
+
+![Keycloak realm openhie, client list after onboarding (verification run)](screenshots/keycloak-clients.png)
+
+*Keycloak realm openhie, client list after onboarding (verification run)*
+
+Register the two OpenHIM channels that route FHIR reads and single-resource writes to HAPI (`openhim-config/hapi-channels.json`). HAPI has no mediator to register them. The script prompts for the OpenHIM root password and is idempotent; run it again after every change to that file.
+
+```bash
+./scripts/apply-hapi-channels.sh
+```
+
+### Step 9: Start the Mediators
+
+```bash
+docker compose up -d identity-mediator transform-mediator
+```
+
+Expected result: OpenHIM Console, Mediators shows `NP Identity Mediator` and the transform mediator registered with current heartbeats. See "OpenHIM Console, Mediators: both platform mediators registered with current heartbeats". An `Invalid env config` error with an empty `OPENHIM_PASSWORD` means an environment file still has no password. Then check that the NP Core IG is loaded (it loads in the background after the first start; allow a few minutes):
+
+```bash
+TOKEN="$(./scripts/get-hospital-token.sh onboarding)"
+curl -s -H "Authorization: DPoP $TOKEN" \
+  'http://localhost:8081/fhir/ValueSet/$expand?url=http://fhir.digitalhealth.gov.np/core/ValueSet/nepal-province-vs' | jq .expansion.total   # 7
+```
+
+![OpenHIM Console, Mediators: both platform mediators registered with current heartbeats](screenshots/openhim-console-mediators.png)
+
+*OpenHIM Console, Mediators: both platform mediators registered with current heartbeats*
+
+### Step 10: Confirm Channels
+
+In the OpenHIM Console, confirm the channels in "Expected channels". Each mediator creates or updates its channels at start-up; the HAPI channels come from Step 8.
+
+**Expected channels**
+
+| Channel | Priority | Role |
+| --- | --- | --- |
+| NP Patient Identity | 1 | `hospital`, `laboratory` |
+| FHIR Middleware: fhir-bundle-v1 | 1 | `hospital`, `laboratory` |
+| FHIR Middleware: cdrs-v1 | 1 | `hospital` |
+| NP Patient Admin Review | 1 | `np-admin-clients` |
+| NP FHIR write | 2 | `hospital`, `laboratory` |
+| NP FHIR read | 2 | `hospital`, `laboratory` |
+
+![OpenHIM Console, Channels after the mediators have started](screenshots/openhim-console-channels.png)
+
+*OpenHIM Console, Channels after the mediators have started*
+
+The Clients page lists each client with its role, and the role matrix shows which channels each role may use ("OpenHIM Console, Clients and roles after onboarding (verification run)").
+
+![OpenHIM Console, Clients and roles after onboarding (verification run)](screenshots/openhim-console-clients.png)
+
+*OpenHIM Console, Clients and roles after onboarding (verification run)*
+
+### Step 11: Onboard Hospitals and Laboratories
+
+Each facility needs three matching records: a HAPI Organization whose NHFR identifier is the facility's NHFR code; a Keycloak `private_key_jwt` client with that code as client ID, DPoP-bound tokens, a mapper that sets the token `sub` to the code, and the SMART scopes of its type; and an OpenHIM client with the same code and role `hospital` or `laboratory`.
+
+```bash
+./scripts/onboard-facility.sh <NHFR_CODE> "<Facility name>" hospital
+./scripts/onboard-facility.sh <NHFR_CODE> "<Laboratory name>" laboratory
+```
+
+The script writes the Organization with the onboarding client's token, then runs `onboard-client.sh`. It prompts for the `hie-client-admin` password and the OpenHIM root password, and stores the private key in `keys/`. Running it again for an existing facility updates its scopes and role; when no local private key exists, the key already registered in Keycloak is kept.
+
+> Important: Transfer each facility's private key to it through a secure channel, then delete the local copy.
+
+The client types and their scopes are in `keycloak/client-types.json`. To change what a type may do, edit that file, run `apply-realm-config.sh`, and run `onboard-client.sh` again for each client of that type.
+
+The manual procedure is reproduced in "Appendix A. Manual Facility Onboarding".
+
+![Keycloak client of a hospital: Signed JWT (RS256) client authentication](screenshots/keycloak-hospital-client-credentials.png)
+
+*Keycloak client of a hospital: Signed JWT (RS256) client authentication*

@@ -1,112 +1,51 @@
-# 18 — Service Management
+# 18. Service Management
 
-The process manager is **Docker Compose** (project name `openhim`). There are no
-systemd units for individual services; Docker itself is the systemd-managed unit.
+## Operations
 
----
+### Service Management
 
-## 1. Lifecycle commands
-
-Run from the repo root (`/opt/openhie`). Add `--profile vps` (or `vps-ip`)
-whenever you used it at `up` time — otherwise Caddy is stopped/left out.
+**Lifecycle commands**
 
 | Action | Command |
-|---|---|
-| Start all | `docker compose up -d` (`--build` first time / after code changes) |
-| Start (VPS) | `docker compose --profile vps up -d --build` |
+| --- | --- |
+| Start all | `docker compose up -d` (add `--profile vps` in domain mode) |
 | Stop all (safe) | `docker compose stop` |
 | Start after stop | `docker compose start` |
-| Restart one service | `docker compose restart <svc>` — **does NOT reload `.env`** |
-| Reload `.env` for one service | `docker compose up -d --force-recreate <svc>` |
-| Status + health | `docker compose ps` |
-| Logs (follow) | `docker compose logs -f <svc>` |
-| Logs (tail) | `docker compose logs --tail 100 <svc>` |
-| Full teardown (destructive) | `docker compose down -v --rmi all` — see [23](23-rollback-disaster-recovery.md) |
+| Restart one service | `docker compose restart <service>` (does not reload environment files) |
+| Reload environment for one service | `docker compose up -d --force-recreate <service>` |
+| Status and health | `docker compose ps` |
+| Follow logs | `docker compose logs -f <service>` |
+| Recent logs | `docker compose logs --tail 100 <service>` |
 
-### The `down` rule
+> Warning: Use `stop` and `start` for routine operations. `docker compose down` removes the containers but keeps every named volume, including the Keycloak data in PostgreSQL. `docker compose down -v` deletes every named volume and is a deliberate full reset only.
 
-> **Never `docker compose down`** for routine ops. It can silently wipe
-> Keycloak's embedded H2 realm (the container boots a fresh empty DB with no
-> error). `docker compose restart keycloak` and `up -d --force-recreate keycloak`
-> are safe (data survives, tested). Use `stop`/`start` to halt the stack.
-> Source: `DEMO.md` warning block, `SETUP-WINDOWS.md` §2.
+Every service has `restart: unless-stopped`, and Docker is enabled at boot, so the stack returns after a host reboot. A service that was stopped before the reboot stays stopped. After a reboot in domain mode, run `docker compose --profile vps up -d` to make sure Caddy is running.
 
-`down -v --rmi all` is only correct as a deliberate full reset
-([23 §5](23-rollback-disaster-recovery.md)).
-
----
-
-## 2. Per-service reference
-
-| Service | `restart:` | Depends on | Start command (compose) | Reload trigger |
-|---|---|---|---|---|
-| `caddy` / `caddy-ip` | `unless-stopped` | openhim-core, keycloak, (console) | image default | edit `Caddyfile` + `docker exec caddy caddy reload` |
-| `openhim-core` | `unless-stopped` | mongo-db | wrapped entrypoint (injects realm key) | `up -d --force-recreate` after `realm-public.pem` changes |
-| `openhim-console` | `unless-stopped` | openhim-core | image default | `up -d --force-recreate` after env change |
-| `mongo-db` | `unless-stopped` | — | image default | — |
-| `keycloak` | `unless-stopped` | — | `start-dev --import-realm` | `restart` / `up -d --force-recreate` (never `down`) |
-| `fhir` (HAPI) | `unless-stopped` | `hapi-db` (healthy) | image default | `up -d --force-recreate` after `application.yaml` change |
-| `hapi-db` | `unless-stopped` | — | image default; healthcheck `pg_isready` | — |
-| `mediator` | `unless-stopped` | openhim-core, fhir | `sh -c "npm install && npm run dev"` | `up -d --force-recreate` after `.env` change |
-| `fhir-intake-mediator` | `unless-stopped` | openhim-core (started), mediator (started) | `sh -c "npm install && npm run dev"` | `up -d --force-recreate` |
-| `admin-mediator` | `unless-stopped` | hapi-db (healthy), openhim-core, fhir | `sh -c "npm install && npm run dev"` | `up -d --force-recreate` |
-| `patient-portal-mediator` | `unless-stopped` | openhim-core, fhir | `sh -c "npm install && npm run dev"` | `up -d --force-recreate` |
-
-Mediators **crash-loop** on boot until the OpenHIM password is propagated
-([05 §12](05-vps-deployment.md)) and the realm key is extracted
-([05 §14](05-vps-deployment.md)) — expected.
-
----
-
-## 3. Boot persistence (survives reboot)
-
-Two things make the stack come back automatically after a host reboot:
-
-1. **Docker daemon enabled:** `sudo systemctl enable --now docker`
-   ([04 §4](04-linux-installation.md), also done by `deploy-vps.sh`).
-2. **`restart: unless-stopped`** on every service in `docker-compose.yml` —
-   Docker restarts them on daemon start, unless they were explicitly `stop`ped.
-
-Verify:
-
-```bash
-systemctl is-enabled docker            # "enabled"
-sudo reboot
-# after reconnect:
-docker compose ps                      # all Up (add --profile vps if used)
-```
-
-> Caveat: a service `stop`ped before the reboot stays stopped
-> (`unless-stopped`). After a reboot, if you used a profile, re-run
-> `docker compose --profile vps up -d` to be sure Caddy is running.
-
-**Recommended production:** a tiny systemd unit that runs
-`docker compose --profile vps up -d` on boot from the repo dir, so the profile
-flag is never forgotten. Not present in the repo — **Requires confirmation** if
-wanted.
-
----
-
-## 4. Applying a config change — decision table
+**Applying configuration changes**
 
 | Changed | Command |
-|---|---|
-| a mediator `.env` value | `docker compose up -d --force-recreate <mediator>` |
-| `OPENHIM_PASSWORD` (root pw) | update all four `*/.env`, then `up -d --force-recreate` those four |
-| `openhim-config/realm-public.pem` (realm rebuilt) | `./keycloak/extract-realm-pubkey.sh` → `up -d --force-recreate openhim-core` → `restart` the 4 mediators |
-| `hapi-config/application.yaml` | `up -d --force-recreate fhir` |
+| --- | --- |
+| A mediator environment value | `docker compose up -d --force-recreate <mediator>` |
+| OpenHIM mediator user password | Change it in the Console, update `env/identity-mediator.env` and `env/transform-mediator.env`, then recreate the mediators |
+| OpenHIM root password | Change it in the Console; nothing else to update |
+| `hapi-config/application.yaml` | `docker compose up -d --force-recreate fhir` |
+| `mediator-config/transform/` | `docker compose up -d --force-recreate transform-mediator` |
+| `openhim-config/hapi-channels.json` | `./scripts/apply-hapi-channels.sh` |
+| `keycloak/client-types.json` | `./scripts/apply-realm-config.sh`, then `onboard-client.sh` for each client of the changed type |
 | `Caddyfile` | `docker exec caddy caddy reload --config /etc/caddy/Caddyfile` |
-| root `.env` (`DOMAIN`/`VPS_IP`/`KEYCLOAK_*`) | `docker compose --profile vps up -d --force-recreate keycloak openhim-core caddy` |
-| mediator **source code** | bind-mounted + `node --watch` → auto-reload (but `admin-mediator/README.md` notes `--watch` is unreliable through the bind mount there → `docker compose restart admin-mediator`) |
-| mediator **dependencies** (`package.json`) | `docker compose up -d --build <mediator>` (or `--force-recreate`, since the container re-runs `npm install` on start) |
+| Root `.env` (`DOMAIN`, `KEYCLOAK_*`, `PUBLIC_BASE_URL`) | `docker compose --profile vps up -d --force-recreate keycloak openhim-core caddy` |
+| `jempi-config/config-reference-link-dp.json` | `docker compose restart identity-mediator`; apply the same file on the JeMPI host |
 
----
+### Logging and Monitoring
 
-## 5. Scaling
+All logs are container standard output. Mediators log with pino (JSON at level `info` when `NODE_ENV=production`). Docker's default json-file driver keeps logs without a size limit; configure `logging` limits in `docker-compose.yml` for production. The OpenHIM transaction log (Console, Transactions) is the primary audit trail and shows the orchestration of every request, including each merge.
 
-Not supported as shipped: `admin_review` DB creation races are only *tolerated*
-(`42P04` swallowed), channel `syncChannels()` would race, and mediators have no
-shared-state coordination. Single instance per mediator. **Recommended
-production:** put a real WSGI-style process count / clustering story in place
-before scaling — currently **out of scope** (`FHIR_MEDIATOR_IMPLEMENTATION.md`
-§9).
+**Health endpoints**
+
+| Target | Check | Expected |
+| --- | --- | --- |
+| OpenHIM Core | `curl -k https://127.0.0.1:8080/heartbeat` on the host | JSON heartbeat |
+| HAPI FHIR | `curl -fsS http://127.0.0.1:8081/fhir/metadata` | CapabilityStatement |
+| Keycloak realm | `curl -fsS http://127.0.0.1:8083/realms/openhie/.well-known/openid-configuration \| jq .issuer` | Issuer URL |
+| JeMPI | `curl <JEMPI_BASE_URL>/countRecords` | Record counts |
+| Host | `docker stats --no-stream`; `df -h /var/lib/docker`; `docker system df` | Within capacity |

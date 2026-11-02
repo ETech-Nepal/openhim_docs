@@ -1,0 +1,15 @@
+sequenceDiagram
+  participant C as Client (hospital / BFF)
+  participant K as Keycloak
+  participant H as OpenHIM Core
+  participant M as Mediator
+  C->>C: sign client assertion (RS256, client key)<br/>sign DPoP proof (htm=POST, htu=token URL)
+  C->>K: POST /token (client_credentials, client_assertion, DPoP header)
+  K-->>C: access_token (token_type DPoP, cnf.jkt = proof key thumbprint, 300 s)
+  C->>C: new DPoP proof per request (htm, htu, ath = SHA-256(token), jti)
+  C->>H: Authorization: DPoP <token><br/>DPoP: <proof>
+  H->>K: JWKS (cached, refetched on unknown kid)
+  H->>H: verify RS256, iss, aud=account<br/>verify proof: key = cnf.jkt, htm, htu, ath, iat ±300 s, jti unused<br/>sub → OpenHIM client → channel role
+  H->>M: request + X-OpenHIM-ClientID
+  M-->>H: OpenHIM response envelope (+ orchestrations)
+  H-->>C: response, transaction logged

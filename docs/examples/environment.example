@@ -1,110 +1,129 @@
-# =============================================================================
-# OpenHIE stack — annotated environment superset
-# Each of the 5 .env files below uses only its own block. Placeholders: <...>.
-# Never commit a filled copy. chmod 600 every real .env.
-# =============================================================================
+# ==== single_stack/.env (root) ====
+# Local defaults. Set DOMAIN and replace both Keycloak URLs before using the vps profile.
+DOMAIN=
+VPS_IP=
+KEYCLOAK_PUBLIC_URL=http://localhost:8083
+KEYCLOAK_ISSUER=http://localhost:8083/realms/openhie
+# Where openhim-core fetches signing keys. Default reaches the bundled Keycloak over the
+# compose network. For an external realm set it to <issuer>/protocol/openid-connect/certs.
+KEYCLOAK_JWKS_URI=http://keycloak:8080/realms/openhie/protocol/openid-connect/certs
+# URL clients use to call OpenHIM. DPoP proofs must name it (htu). vps: https://openhim.<DOMAIN>
+PUBLIC_BASE_URL=https://localhost:5000
 
-# -----------------------------------------------------------------------------
-# ROOT  ./.env   (compose variable substitution; VPS only)
-# -----------------------------------------------------------------------------
-# Domain mode (profile: vps):
-DOMAIN=hie.example.org
-KEYCLOAK_PUBLIC_URL=https://keycloak.hie.example.org
-KEYCLOAK_ISSUER=https://keycloak.hie.example.org/realms/openhie
-# Raw-IP test mode (profile: vps-ip) — use instead of the three above:
-# VPS_IP=203.0.113.10
-# KEYCLOAK_PUBLIC_URL=http://203.0.113.10
-# KEYCLOAK_ISSUER=http://203.0.113.10/realms/openhie
-# (KEYCLOAK_PUBLIC_URL and KEYCLOAK_ISSUER must match apart from /realms/openhie)
+# Required secrets (no defaults). Generate each with: openssl rand -base64 32
+HAPI_DB_PASSWORD=
+KEYCLOAK_DB_PASSWORD=
+KEYCLOAK_ADMIN_PASSWORD=
+IDENTITY_DB_PASSWORD=
+OPENHIM_SESSION_KEY=
 
-# -----------------------------------------------------------------------------
-# mediator/.env   (FHIR MPI Orchestrator — urn:mediator:fhir-mpi-orchestrator)
-# -----------------------------------------------------------------------------
-MEDIATOR_PORT=4000
-MEDIATOR_URN=urn:mediator:fhir-mpi-orchestrator
-MEDIATOR_ROUTE_HOST=mediator
-NODE_ENV=production
-OPENHIM_API_URL=https://openhim-core:8080
-OPENHIM_USERNAME=root@openhim.org
-OPENHIM_PASSWORD=<openhim-root-password>
-OPENHIM_TRUST_SELF_SIGNED=true
-OPENHIM_CHANNEL_ROLE=np-fhir-clients
-HAPI_FHIR_BASE_URL=http://fhir:8080/fhir
-HAPI_TIMEOUT_MS=15000
-JEMPI_BASE_URL=http://202.51.71.81:50000/JeMPI   # or http://10.8.0.1:50000/JeMPI via WireGuard
-JEMPI_REGISTER_ROUTE=/crRegister
-JEMPI_FIND_ROUTE=/crFind
-JEMPI_CANDIDATES_ROUTE=/crCandidates
-JEMPI_GOLDEN_GET_ROUTE=/expandedGoldenRecord
-JEMPI_TIMEOUT_MS=10000
-JEMPI_CANDIDATE_THRESHOLD=0.9
-JEMPI_DEFAULT_FACILITY=UNKNOWN
-# Only for the onboard-hospital.sh step-4 fallback (Keycloak refuses sub override):
-# FACILITY_REGISTRY_JSON={"<keycloak-service-account-uuid>":"<nhfr-code>"}
+# Tag (commit SHA) of the images built from the openhie repository:
+# openhie-hapi, openhie-identity-mediator, fhir-transform-mediator,
+# openhie-patient-portal-mediator.
+OPENHIE_IMAGE_TAG=74c064e72afd15fbc62f834ca44a1669c47776d7
 
-# -----------------------------------------------------------------------------
-# fhir-intake-mediator/.env   (urn:mediator:np-fhir-intake — POST /ingest)
-# -----------------------------------------------------------------------------
-MEDIATOR_PORT=4003
-MEDIATOR_URN=urn:mediator:np-fhir-intake
-MEDIATOR_ROUTE_HOST=fhir-intake-mediator
-NODE_ENV=production
-OPENHIM_API_URL=https://openhim-core:8080
-OPENHIM_USERNAME=root@openhim.org
-OPENHIM_PASSWORD=<openhim-root-password>
-OPENHIM_TRUST_SELF_SIGNED=true
-OPENHIM_CHANNEL_ROLE=np-fhir-clients          # reuse hospital clients; default is np-fhir-intake-clients
-FHIR_ORCHESTRATOR_BASE_URL=http://mediator:4000
-FHIR_ORCHESTRATOR_TIMEOUT_MS=20000
-
-# -----------------------------------------------------------------------------
-# admin-mediator/.env   (urn:mediator:patient-admin-review — /admin/review/*)
-# -----------------------------------------------------------------------------
+# ==== single_stack/env/identity-mediator.env ====
+# Mediator
 MEDIATOR_PORT=4002
-MEDIATOR_URN=urn:mediator:patient-admin-review
-MEDIATOR_ROUTE_HOST=admin-mediator
+MEDIATOR_URN=urn:mediator:np-identity
 NODE_ENV=production
+MEDIATOR_ROUTE_HOST=identity-mediator
+
+# OpenHIM Core API: limited user with role mediator-registration, not root.
 OPENHIM_API_URL=https://openhim-core:8080
-OPENHIM_USERNAME=root@openhim.org
-OPENHIM_PASSWORD=<openhim-root-password>       # .env.example ships "admin" — OVERWRITE
+OPENHIM_USERNAME=mediators@openhim.local
+OPENHIM_PASSWORD=
 OPENHIM_TRUST_SELF_SIGNED=true
-OPENHIM_CHANNEL_ROLE=np-admin-clients
+OPENHIM_PATIENT_ROLES=hospital,laboratory
+OPENHIM_ADMIN_ROLE=np-admin-clients
+
+# Client tokens forwarded by OpenHIM are verified against the realm.
+# KEYCLOAK_ISSUER comes from the root .env (compose sets it).
+KEYCLOAK_JWKS_URI=http://keycloak:8080/realms/openhie/protocol/openid-connect/certs
+ADMIN_CLIENT_IDS=admin-portal
+
+# This mediator's own client for its HAPI writes (private_key_jwt + DPoP).
+KEYCLOAK_TOKEN_URL=http://keycloak:8080/realms/openhie/protocol/openid-connect/token
+IDENTITY_CLIENT_ID=identity-mediator
+IDENTITY_CLIENT_KEY_PATH=/run/secrets/identity-mediator.key.pem
+
+# HAPI FHIR
 HAPI_FHIR_BASE_URL=http://fhir:8080/fhir
 HAPI_TIMEOUT_MS=15000
-JEMPI_BASE_URL=http://202.51.71.81:50000/JeMPI   # REQUIRED — its own copy, distinct from mediator/.env
+
+# JeMPI over the WireGuard tunnel
+JEMPI_BASE_URL=http://10.60.0.2:50000/JeMPI
 JEMPI_TIMEOUT_MS=15000
-REVIEW_DB_HOST=hapi-db
-REVIEW_DB_PORT=5432
-REVIEW_DB_USER=admin
-REVIEW_DB_PASSWORD=<hapi-db-password>
-REVIEW_DB_NAME=admin_review
+
+# Identity database (role and database created by hapi-db/init/10-roles.sh)
+IDENTITY_DB_HOST=hapi-db
+IDENTITY_DB_PORT=5432
+IDENTITY_DB_USER=identity
+# IDENTITY_DB_PASSWORD comes from the root .env (compose sets it).
+IDENTITY_DB_NAME=identity
+
+# Duplicate review: scoring and the hold band.
 SCORING_CONFIG_PATH=/config/config-reference-link-dp.json
 REVIEW_LOW_THRESHOLD=0.65
 REVIEW_HIGH_THRESHOLD=0.75
 PLACEHOLDER_PHONES=9800000000,0000000000,9999999999
 EXACT_MATCH_FIELDS=dob,national_id,phone_number
 DISCRIMINATING_FIELDS=dob,national_id,phone_number
-MERGE_REFERENCING_TYPES=Encounter,Observation,DocumentReference,Condition,Procedure
 SCAN_ON_BOOT=false
 SCAN_PAGE_SIZE=50
 
-# -----------------------------------------------------------------------------
-# patient-portal-mediator/.env   (urn:mediator:patient-portal — GET /patient-portal/*)
-# -----------------------------------------------------------------------------
+# ==== single_stack/env/transform-mediator.env ====
+MEDIATOR_PORT=4005
+MEDIATOR_URN=urn:mediator:fhir-transform
+MEDIATOR_ROUTE_HOST=transform-mediator
+CONFIG_DIR=/app/config
+FHIR_VALIDATOR_IG=/config/np.core-1.0.0.tgz
+VALIDATOR_URL=http://127.0.0.1:8081/validateResource
+
+# Limited OpenHIM user (role mediator-registration), not root. See README.
+OPENHIM_API_URL=https://openhim-core:8080
+OPENHIM_USERNAME=mediators@openhim.local
+OPENHIM_PASSWORD=
+OPENHIM_TRUST_SELF_SIGNED=true
+
+# Client tokens forwarded by OpenHIM are verified against the realm.
+# KEYCLOAK_ISSUER comes from the root .env (compose sets it).
+KEYCLOAK_JWKS_URI=http://keycloak:8080/realms/openhie/protocol/openid-connect/certs
+
+# Where Patients and clinical data go.
+IDENTITY_PATIENT_URL=http://identity-mediator:4002/fhir/Patient
+HAPI_FHIR_URL=http://fhir:8080/fhir
+
+# ==== single_stack/env/patient-portal-mediator.env ====
+# Patient-portal mediator (read-only aggregate view)
 MEDIATOR_PORT=4001
 MEDIATOR_URN=urn:mediator:patient-portal
-MEDIATOR_ROUTE_HOST=patient-portal-mediator
 NODE_ENV=production
+# Host OpenHIM uses to reach this mediator (compose service name).
+MEDIATOR_ROUTE_HOST=patient-portal-mediator
+
+# OpenHIM Core API — Docker-internal service name on the `openhim` network.
 OPENHIM_API_URL=https://openhim-core:8080
-OPENHIM_USERNAME=root@openhim.org
-OPENHIM_PASSWORD=<openhim-root-password>
+# Limited OpenHIM user (role mediator-registration), not root. See README.
+OPENHIM_USERNAME=mediators@openhim.local
+OPENHIM_PASSWORD=
 OPENHIM_TRUST_SELF_SIGNED=true
+# Role bound to the patient-portal channel; the portal BFF system client holds it.
 OPENHIM_PORTAL_CHANNEL_ROLE=patient-portal-clients
+
+# HAPI FHIR — read directly with this mediator's own read-only client token.
 HAPI_FHIR_BASE_URL=http://fhir:8080/fhir
 HAPI_TIMEOUT_MS=15000
-# Production: verify Keycloak RS256 patient tokens via JWKS —
-PORTAL_PATIENT_JWKS_URL=https://keycloak.hie.example.org/realms/openhie/protocol/openid-connect/certs
-PORTAL_PATIENT_TOKEN_ISSUER=https://keycloak.hie.example.org/realms/openhie
+# KEYCLOAK_ISSUER comes from the root .env (compose sets it).
+KEYCLOAK_TOKEN_URL=http://keycloak:8080/realms/openhie/protocol/openid-connect/token
+PORTAL_CLIENT_ID=patient-portal-mediator
+PORTAL_CLIENT_KEY_PATH=/run/secrets/patient-portal-mediator.key.pem
+
+# ── Verify the forwarded X-Patient-Token ─────────────────────────────────────
+# Dev path: HS256, shared with the BFF's SESSION_JWT_SECRET (must match exactly).
+# Leave PORTAL_PATIENT_JWKS_URL unset to use this.
+PORTAL_PATIENT_SHARED_SECRET=change-me-same-as-bff-SESSION_JWT_SECRET
+PORTAL_PATIENT_TOKEN_ISSUER=nepal-patient-portal
 PORTAL_GID_CLAIM=gid
-# Dev fallback (drop the JWKS_URL line and use this instead):
-# PORTAL_PATIENT_SHARED_SECRET=<exact-copy-of-BFF-SESSION_JWT_SECRET>
+# Production: verify Keycloak RS256 tokens via JWKS instead (then drop the secret).
+# PORTAL_PATIENT_JWKS_URL=https://keycloak:8443/realms/openhie/protocol/openid-connect/certs

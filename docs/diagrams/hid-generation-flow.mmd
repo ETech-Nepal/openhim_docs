@@ -1,20 +1,14 @@
-%% HID = Nepal Health ID + JeMPI golden UID. This shows both and their 1:1 mapping.
-%% Source: mediator/src/fhir/healthId.js header, providers/jempiProvider.js, DEMO.md.
+%% Health ID issuing and its 1:1 binding to the JeMPI golden record (identity mediator, src/patient/register.ts)
 flowchart LR
+    IN["Patient write<br/>POST/PUT /fhir/Patient<br/>(or CDRS row, Bundle entry)"] --> MRN["Scope MRNs to the caller's<br/>hospital-mrn/&lt;NHFR&gt; system"]
+    MRN --> RES["Reserve Health ID candidate<br/>in health_ids (status reserved)<br/>collision: regenerate, max 5, else 502"]
+    RES --> REG["JeMPI POST /crRegister<br/>auxId = candidate"]
+    REG -->|new golden record| BIND["Bind candidate to golden_uid<br/>(status active)"]
+    REG -->|existing golden record| KEEP["Keep its Health ID<br/>release the candidate"]
+    BIND --> HAPI
+    KEEP --> HAPI
+    HAPI["HAPI Patient<br/>identifier nepal-health-id (official, health-id)<br/>identifier jempi-golden-uid<br/>create: If-None-Exist on Health ID<br/>update: PUT + If-Match"]
     subgraph JeMPI
-      G["golden record\nuid = 0x51\nauxId = 61173077335 (= Health ID)"]
-      I1["interaction (hospital A)"]
-      I2["interaction (hospital B)"]
-      G --- I1
-      G --- I2
+      G["golden record<br/>uid 0x17, auxId IH9625308"]
     end
-    subgraph HAPI
-      P["Patient/&lt;uuid&gt;\nidentifier[nepal-health-id] = 61173077335\nidentifier[jempi-golden-uid] = 0x51\nmeta.tag[source-facility] = 3130400221"]
-    end
-    IN["Patient write"] --> MAP["map FHIR -> JeMPI demographicData\n+ sourceId.facility (server-derived)\n+ auxId = Health ID"]
-    MAP --> REG["POST /crRegister"]
-    REG -->|"new golden or link"| G
-    REG -->|"409 exists, no UID"| CAND["POST /crCandidates -> golden UID + auxId"]
-    CAND --> G
-    G -. "1:1 maintained by mediator" .- P
-    G -->|"auxId read back on re-registration"| P
+    REG -.-> G

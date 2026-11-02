@@ -1,0 +1,17 @@
+sequenceDiagram
+  participant B as Admin portal
+  participant H as OpenHIM
+  participant R as Identity mediator
+  participant J as JeMPI
+  participant F as HAPI
+  B->>H: POST /admin/review/scan
+  H->>R: forward
+  R->>J: list golden records, block candidates (/customSearch/golden)
+  R->>R: Fellegi-Sunter score with JeMPI m/u weights<br/>queue pairs ≥ 0.65 (possible), ≥ 0.75 (likely)
+  B->>H: GET /admin/review/tasks, /tasks/{id}
+  B->>H: POST /admin/review/tasks/{id}/merge {survivorUid} + X-Admin-User
+  R->>R: lock task row (FOR UPDATE NOWAIT), else 409
+  R->>J: /relink each losing interaction to the survivor
+  R->>F: move clinical records to the survivor<br/>survivor keeps both MRNs (If-Match)<br/>retire the loser: active=false, link replaced-by (If-Match)<br/>move records once more
+  R->>R: loser's Health ID retired, replaced_by = survivor's
+  R-->>B: task MERGED (or MERGE_PARTIAL, retryable)

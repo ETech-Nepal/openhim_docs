@@ -1,179 +1,146 @@
-# 08 — GUI Setup
+# 08. GUI Guide
 
-Operations that can be done through a web UI instead of the CLI. Three GUIs are
-involved:
+The platform has four web interfaces. All screenshots were captured on 2 November 2026
+from the verification deployment and show synthetic data only (family names starting
+with `SYN`).
 
-| GUI | URL (local) | URL (VPS domain) | Credentials |
-|---|---|---|---|
-| OpenHIM Console | `http://<host>:9000` | `https://console.<DOMAIN>` | `root@openhim.org` / `openhim-password` (first run) |
-| Keycloak Admin Console | `http://<host>:8083` | `https://keycloak.<DOMAIN>` | `admin` / `admin` (`KC_BOOTSTRAP_ADMIN_*`) |
-| HAPI FHIR Tester UI | `http://<host>:8081/` | not exposed via Caddy | none (unauthenticated) |
+| Interface | Local address | Domain mode | Used for |
+| --- | --- | --- | --- |
+| OpenHIM Console | `http://localhost:9000` (loopback) | `https://console.<DOMAIN>` | Mediators, channels, clients, transaction log |
+| Keycloak administration console | `http://localhost:8083` (loopback) | Not published; SSH tunnel to 8083 | Realm `openhie`, clients, keys, scopes |
+| JeMPI web interface | `http://<jempi-host>:3000` | Not published | Golden records, interactions, linking statistics |
+| Administration portal | `http://localhost:8091` (BFF on 4200) | Behind a TLS proxy | Duplicate review: scan, merge, dismiss |
 
-> **Screenshot Required: OpenHIM Console login screen** — navigate to
-> `http://<host>:9000`; capture the login form with the email field showing
-> `root@openhim.org`; caption "OpenHIM Console first login".
+From a workstation, reach the loopback-only interfaces through an SSH tunnel, for example
+`ssh -L 9000:127.0.0.1:9000 -L 8080:127.0.0.1:8080 -L 8083:127.0.0.1:8083 <user>@<host>`.
 
----
+## OpenHIM Console
 
-## 1. Accept the OpenHIM self-signed certificate
+### Sign in
 
-The Console's browser calls fail silently until the Core API cert is trusted.
+Open the Console. If it reports that it cannot reach the server, open
+`https://localhost:8080/heartbeat` (domain mode: `https://api.<DOMAIN>/heartbeat`) in the
+same browser, accept the self-signed certificate, and return. Sign in as
+`root@openhim.org`; on a new deployment the initial password is `openhim-password`, and
+it must be changed at once in the Console (**Profile**). Change passwords only in the
+Console: OpenHIM keeps a second password hash for its token login that only the Console
+updates.
 
-1. Open `https://<host>:8080/heartbeat` (or `https://api.<DOMAIN>/heartbeat`).
-2. Click through the browser warning (**Advanced → Continue / Proceed**).
-3. You should see a small JSON `{"master":...}` heartbeat body.
+![OpenHIM Console sign-in](screenshots/openhim-console-login.png)
 
-> **Screenshot Required: browser certificate warning for `:8080/heartbeat`** —
-> show the "Your connection is not private" page and the Advanced link; caption
-> "Trust the OpenHIM Core self-signed cert before using the Console".
+The **Dashboard** charts render empty in the delivered Console build; use the
+**Transaction log** instead.
 
----
+### Mediators
 
-## 2. Keycloak: realm, client, mapper (GUI equivalent of `setup.sh` / parts of `onboard-hospital.sh`)
+**Mediators** lists every registered mediator with its last heartbeat. Both platform
+mediators (`urn:mediator:np-identity`, `urn:mediator:fhir-transform`) must show a heartbeat
+from the last minute; the optional patient portal mediator appears when it runs.
 
-### 2a. Create the realm
+![Mediators](screenshots/openhim-console-mediators.png)
 
-1. Admin Console → top-left realm dropdown → **Create realm**.
-2. **Realm name:** `openhie`. **Enabled:** on. **Create**.
+### Channels
 
-> **Screenshot Required: Keycloak "Create realm" dialog** — field `Realm name` =
-> `openhie`; caption "Create the openhie realm".
+**Channels** shows the seven channels (six platform channels and the optional
+`NP Patient Portal`). The mediators create theirs at start-up; `NP FHIR read` and
+`NP FHIR write` come from `apply-hapi-channels.sh`.
 
-### 2b. Create a hospital client (private_key_jwt)
+![Channels](screenshots/openhim-console-channels.png)
 
-1. Realm `openhie` → **Clients** → **Create client**.
-2. **Client type:** OpenID Connect. **Client ID:** the NHFR code, e.g.
-   `3130400221`. **Next**.
-3. **Client authentication:** ON. **Authentication flow:** enable **Service
-   account roles**, disable **Standard flow**. **Next → Save**.
-4. **Credentials** tab → **Client Authenticator:** *Signed Jwt*. Set **Signing
-   algorithm** = `RS256`.
-5. **Keys** tab → **Use JWKS URL:** OFF → **Import Key** → paste the public key
-   from `keycloak/keys/<nhfr>.pub.pem` (generated with `openssl genrsa` +
-   `openssl rsa -pubout`, see [07 §6b](07-manual-setup.md)).
+### Clients and roles
 
-### 2c. Force the token `sub` to the NHFR code
+**Clients** shows the role matrix (which role may use which channel) and the clients.
+Hospitals and laboratories appear with their NHFR code as Client ID and role `hospital` or
+`laboratory`; the administration portal with `np-admin-clients`. Never give a client a
+password: clients authenticate with DPoP-bound Keycloak tokens. Create clients with the
+onboarding scripts ([06](06-automated-setup.md)).
 
-1. Client → **Client scopes** → `<client-id>-dedicated` → **Add mapper → By
-   configuration → Hardcoded claim**.
-2. **Name:** `sub-as-nhfr`. **Token Claim Name:** `sub`. **Claim value:** the
-   NHFR code. **Claim JSON Type:** String. **Add to access token:** ON. **Add to
-   ID token / userinfo:** OFF. **Save**.
+![Clients and roles](screenshots/openhim-console-clients.png)
 
-> **Screenshot Required: Keycloak "Hardcoded claim" mapper form** — Token Claim
-> Name `sub`, Claim value `3130400221`, Add to access token ON; caption "Lock the
-> token subject to the facility's NHFR code".
+### Transaction log and traces
 
-### 2d. Demo user (optional)
+**Transaction log** lists every request with its channel, client and status. Open a row
+to see the request, the response and the **Orchestrations**: every downstream call the
+request caused.
 
-**Users → Add user** → username `demo`, email `demo@example.com`, first/last
-name set, **Email verified** ON, **Required user actions** empty → **Create** →
-**Credentials → Set password** `demo123`, **Temporary** OFF.
+![Transaction log](screenshots/openhim-console-transactions.png)
 
----
+A new patient's registration (`NP Patient Identity`): JeMPI register, JeMPI candidates,
+HAPI read by Health ID, HAPI create. A known patient ends with HAPI update instead.
 
-## 3. OpenHIM Console
+![Trace of a new patient registration](screenshots/openhim-console-tx-patient-new.png)
 
-### 3a. Change the root password (GUI equivalent of `SETUP.md` §2b)
+A CDRS request (`FHIR Middleware: cdrs-v1`): request validation, identity, dispatch.
 
-1. Log in `root@openhim.org` / `openhim-password`.
-2. You are prompted to set a new password on first login (or **Users** → your
-   user → **Edit** → set password). Record it, then propagate it to the four
-   mediator `.env` files ([07 §3](07-manual-setup.md)).
+![Trace of a CDRS request](screenshots/openhim-console-tx-cdrs.png)
 
-### 3b. Confirm mediators & channels (GUI equivalent of `syncChannels()`)
+When OpenHIM refuses a request for authentication or role reasons, the client receives
+`401` with an empty body; the reason is in `docker compose logs openhim-core`.
 
-1. **Mediators** tab → all of `NP FHIR MPI Orchestrator`, `NP FHIR Intake
-   Mediator`, `NP Patient Admin Review Mediator`, `NP Patient Portal Mediator`
-   show green / heartbeating.
-2. **Channels** tab → `NP FHIR Orchestrator` (`^/fhir(/.*)?$`), `NP FHIR Intake`
-   (`^/ingest/?$`), `NP Patient Admin Review` (`^/admin/.*$`), `NP Patient
-   Portal` (`^/patient-portal/.*$`) all present and **Enabled**.
+## Keycloak administration console
 
-> **Screenshot Required: OpenHIM Console Mediators tab** — all four mediators
-> listed with a green heartbeat indicator; caption "All mediators registered and
-> heartbeating".
+Sign in to the `master` realm as `admin` with `KEYCLOAK_ADMIN_PASSWORD`, then switch to
+realm **openhie**. Routine client work is done by `hie-client-admin`
+(`realm-management/manage-clients`) or by the scripts.
 
-### 3c. Create a Client (GUI equivalent of `create-hip-client.js`)
+**Clients** lists the facility clients (NHFR codes) and the platform clients.
 
-1. **Clients** → **+ Client**.
-2. **Client ID:** the token `sub` (the NHFR code for a hospital;
-   `admin-portal` / `patient-portal` for a BFF).
-3. **Client Name:** free text.
-4. **Roles:** add the matching role — `np-fhir-clients` (hospital / intake),
-   `np-admin-clients` (admin BFF), `patient-portal-clients` (portal BFF).
-5. **Authentication:**
-   - Hospital (JWT): no password — OpenHIM maps the JWT `sub` to this Client ID.
-   - BFF (Basic): choose **Basic** and set the password (must match the BFF's
-     `OPENHIM_CLIENT_PASSWORD`).
-6. **Save**.
+![Keycloak clients](screenshots/keycloak-clients.png)
 
-> **Screenshot Required: OpenHIM Console "Add Client" form** — Client ID
-> `3130400221`, role `np-fhir-clients` added, no password; caption "Register a
-> hospital as an OpenHIM Client (JWT sub → Client ID)".
+A facility client authenticates with **Signed JWT** (RS256): its public key is imported
+under **Keys** (**Use JWKS URL** off), and **Advanced** has DPoP-bound access tokens on.
 
-### 3d. Inspect a transaction / orchestration trail
+![Client credentials: Signed JWT](screenshots/keycloak-hospital-client-credentials.png)
 
-1. **Transactions** tab → click a row.
-2. **Orchestrations** panel lists each downstream call in order — for a Patient
-   write: `JeMPI register` → `HAPI read Patient by Health ID` → `PUT HAPI
-   Patient` (`DEMO.md` §6).
+![Client keys: imported public key](screenshots/keycloak-hospital-client-keys.png)
 
-> **Screenshot Required: OpenHIM Console transaction detail with orchestrations**
-> — a Patient POST expanded, showing the three orchestration steps; caption "The
-> orchestration trail is the live flow diagram".
+**Realm settings → Keys** shows the realm's RS256 signing key. OpenHIM and HAPI read it
+from the JWKS endpoint, so a key rotation needs no file copy or restart.
 
-### 3e. Edit a channel's allowed roles
+![Realm keys](screenshots/keycloak-realm-keys.png)
 
-**Channels** → the channel → **Edit** → **Access Control** → add/remove roles in
-**Allowed roles and clients** → **Save**. (Only needed if you change the role
-model; the mediator re-asserts its own `allow` list on every boot.)
+## JeMPI web interface
 
----
+The JeMPI interface (port 3000, single sign-on off in the verification build) shows
+the record counts and linking statistics, lets an operator browse interactions and open
+a golden record. Use it to inspect identity, not to merge: merges go through the
+administration portal so that JeMPI and HAPI stay in step.
 
-## 4. HAPI FHIR Tester UI
+![JeMPI dashboard](screenshots/jempi-dashboard.png)
 
-`http://<host>:8081/` → **Local Tester**.
+![JeMPI browse](screenshots/jempi-browse.png)
 
-### 4a. Create / find an Organization (GUI equivalent of `create-org.sh`)
+![JeMPI golden record](screenshots/jempi-golden-record.png)
 
-1. **Server Home** → resource **Organization** → **Search**.
-2. Add search param `identifier` =
-   `http://mohp.gov.np/fhir/NamingSystem/nhfr|3130400221` → **Search**.
-3. To create: **Create** → paste the Organization JSON from
-   [07 §6a](07-manual-setup.md) → **Create/Update**.
+## Administration portal
 
-### 4b. Verify a Patient's Health ID (demo-proof)
+The portal's BFF signs in to Keycloak as `admin-portal` and calls `/admin` through OpenHIM
+with DPoP proofs; every merge is therefore in the OpenHIM transaction log. Sign-in is a
+single development credential pair (`ADMIN_USERNAME`, `ADMIN_PASSWORD` in
+`admin_portal/backend/.env`) until Keycloak users replace it.
 
-1. Resource **Patient** → **Search** → `identifier` =
-   `http://mohp.gov.np/fhir/NamingSystem/nepal-health-id|<id>` (or search by
-   `http://mohp.gov.np/fhir/NamingSystem/bima-insurance-number|<imis>`).
-2. Open the result: confirm it carries **both** `nepal-health-id` and
-   `jempi-golden-uid` identifiers and a `meta.tag` `source-facility`.
-3. Follow the linked **Encounter** search (`subject=Patient/<id>`).
+![Administrator sign-in](screenshots/admin-portal-signin.png)
 
-> **Screenshot Required: HAPI Tester Patient read showing both identifiers** —
-> the `identifier` array with `nepal-health-id` and `jempi-golden-uid`, and
-> `meta.tag` `source-facility`; caption "Generated Health ID + JeMPI golden UID
-> on a persisted Patient". Use synthetic data only (e.g. Demo Patient).
+**Scan for duplicates** queues candidate pairs. Each row shows the score and band
+(`likely` from 75%, `possible` from 65%), both names, the date of birth, the Health IDs
+and the fields that differ.
 
-> ⚠️ The Tester UI is **unauthenticated read/write** on the FHIR store and is
-> only bound to `127.0.0.1` in compose. Do not expose `8081`.
+![Review queue](screenshots/admin-portal-queue.png)
 
----
+Opening a pair shows both records side by side (Health ID, golden UID, facilities, MRNs,
+number of clinical records) and the field-by-field evidence with each field's weight.
+The side with more clinical history is preselected as the survivor.
 
-## 5. Provider / VPS GUIs (external — placeholders)
+![Pair detail](screenshots/admin-portal-pair-detail.png)
 
-> **Screenshot Required: VPS provider firewall rules** — the cloud console's
-> security-group / firewall page showing inbound rules for `22` (restricted),
-> `80`, `443` only; caption "Only SSH, HTTP and HTTPS inbound for the `vps`
-> profile".
+**Merge — same person** asks for confirmation naming the Health ID that is retired and
+the one that survives. A merge cannot be undone. **Not the same person** dismisses the
+pair for good.
 
-> **Screenshot Required: DNS A-record management** — the DNS provider's record
-> editor with four A records (`keycloak`, `openhim`, `api`, `console`) pointing
-> at the VPS IP; caption "Four A records must resolve before the first
-> `--profile vps up`".
+![Merge confirmation](screenshots/admin-portal-merge-confirm.png)
 
-> **Screenshot Required: certificate issuance in Caddy logs** — terminal output
-> of `docker compose logs -f caddy` showing "certificate obtained successfully"
-> once per subdomain; caption "Caddy obtains Let's Encrypt certs on first boot".
+![Merged pairs](screenshots/admin-portal-merged.png)
+
+> Known issue: in the pair view the evidence table can list the two records in the
+> opposite order to the cards above it (record A in the table is the right-hand card).
+> Read the values, not the column position.

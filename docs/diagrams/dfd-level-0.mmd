@@ -2,20 +2,18 @@
 flowchart LR
     EMR["Hospital EMR"]
     CDRS["CDRS dump script"]
-    ADMINU["Data-quality admin"]
-    PATIENT["Patient (via portal BFF)"]
     KC["Keycloak IdP"]
+    ADMINU["Data-quality admin"]
     JEMPI["JeMPI MPI (external)"]
 
-    SYS(("OpenHIE Exchange\n(OpenHIM + mediators + HAPI)"))
+    SYS(("OpenHIE Exchange<br/>(OpenHIM + mediators<br/>+ HAPI)"))
 
     EMR -->|"FHIR resource + JWT"| SYS
-    SYS -->|"persisted resource + Health ID + golden UID"| EMR
-    CDRS -->|"raw CDRS encounter row + JWT"| SYS
+    SYS -->|"persisted resource +<br/>Health ID + golden UID"| EMR
+    CDRS -->|"raw CDRS encounter<br/>row + JWT"| SYS
     SYS -->|"Bundle result"| CDRS
-    ADMINU -->|"review / merge / dismiss decision"| SYS
-    SYS -->|"duplicate queue + scored evidence"| ADMINU
-    PATIENT -->|"X-Patient-Token"| SYS
-    SYS -->|"aggregate clinical summary (no ids)"| PATIENT
-    KC -->|"RS256 public key / tokens"| SYS
-    SYS <-->|"crRegister / crCandidates / relink / customSearch"| JEMPI
+    KC -->|"RS256 public key<br/>(JWKS)"| SYS
+    SYS -->|"duplicate queue +<br/>scored evidence"| ADMINU
+    ADMINU -->|"review / merge /<br/>dismiss decision"| SYS
+    SYS -->|"crRegister / crCandidates /<br/>relink / customSearch"| JEMPI
+    JEMPI -->|"golden records +<br/>audit trail"| SYS

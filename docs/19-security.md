@@ -1,149 +1,51 @@
-# 19 — Security
+# 19. Security
 
-Two strictly separated categories:
+![Trust boundaries](diagrams/trust-boundaries.png)
 
-- **Current implementation** — controls the code / compose file enforces today.
-- **Recommended production hardening** — not in place; do not represent as
-  existing.
+## Security Architecture
 
----
+### Security Controls in Place
 
-## 1. Current implementation
+**Implemented security controls**
 
-### 1.1 Authentication
+| Area | Control |
+| --- | --- |
+| Client authentication | Keycloak `private_key_jwt`; RS256 access tokens verified by OpenHIM against the realm JWKS (fetched live and cached; refetched on an unknown `kid`) |
+| Sender constraint | DPoP (RFC 9449) proof on every request: a realm client policy (`dpop-bind-enforcer`, all clients) binds every token to a key; single-use `jti`; `htu` bound to `PUBLIC_BASE_URL` |
+| Authorization | SMART v2 scopes in the token ("Client types and SMART v2 scopes"), checked by HAPI for every request and every Bundle entry and by the identity mediator for Patient writes; OpenHIM channel roles `hospital`, `laboratory`, `np-admin-clients` select the route |
+| Facility identity | Taken from the verified token's client (the NHFR code), never from a header or the payload; enforced on every write (Encounter namespace, `serviceProvider`, MRN system, `source-facility` tag and ownership); facilities cannot write Organizations or Practitioners |
+| Network isolation | HAPI refuses requests without a valid token; databases and mediators publish no host port; Keycloak, HAPI, the OpenHIM API, OpenHIM port 5001 and the Console bind to loopback; the Keycloak administration console is not published by Caddy; JeMPI is reached only through a WireGuard tunnel |
+| Transport | Caddy terminates Let's Encrypt TLS on port 443 in domain mode; OpenHIM ports 5000 and 8080 use self-signed certificates |
+| Input validation | Strict CDRS row validation in the transform mediator; NP Core profile validation in HAPI; DocumentReference content-type allow list; conditional references must match exactly one Patient and may not use the shared MRN system |
+| Data access | Searches must name one patient or one directory entry; chained searches, wildcard includes and pages above 100 are refused |
+| Audit | Every routed request and orchestration is recorded in the OpenHIM transaction log; merges and dismissals require `X-Admin-User`, set by the portal BFF from the verified session, and `np-admin-clients` is granted only to the portal client |
+| Secrets | Database and Keycloak administrator passwords are required values in `.env`, with no defaults; each database owner has its own role; mediators log in to OpenHIM with a dedicated non-root user; `.env`, `env/*.env` and `keys/` are ignored by Git |
 
-| Caller | Mechanism | Verified by |
-|---|---|---|
-| Hospital EMR / CDRS | Keycloak `private_key_jwt` (client-credentials), RS256 JWT as `Bearer` | OpenHIM Core, **offline** against `openhim-config/realm-public.pem`; checks `iss` (`authentication_jwt_issuer`), `aud` (`account`), `alg` (`RS256`) |
-| Demo user | Keycloak password grant on `demo-client` | same |
-| Admin portal BFF | OpenHIM Basic auth, client `admin-portal`, `bcrypt` password hash | OpenHIM Core |
-| Patient portal BFF | OpenHIM Basic auth, client `patient-portal` | OpenHIM Core |
-| Individual patient | `X-Patient-Token` forwarded by the BFF | `patient-portal-mediator` independently (`jose` — RS256 via JWKS, or HS256 via shared secret in dev) |
+### Trust Boundaries
 
-Mediators themselves have **no auth** — they trust OpenHIM's channel + role
-check. This is why **no mediator publishes a host port** (`docker-compose.yml`
-per-service comments).
+Requests cross four boundaries: the public edge (Caddy and host firewall), the authentication boundary (OpenHIM Core), the internal Docker network (mediators, HAPI, databases), and the external JeMPI host. No internal hop is trusted because of where it comes from: the mediators and HAPI verify the client's token themselves. DPoP is checked once, at OpenHIM; inside the network the token signature, issuer and expiry are checked. HAPI is also bound to loopback. JeMPI is reached through a WireGuard tunnel; the JeMPI firewall accepts port 50000 only on the tunnel interface from the platform host, so the MPI traffic is encrypted and not reachable from any other network.
 
-### 1.2 Authorization
+### Operational Security Constraints
 
-- OpenHIM **channels** gate by role: `np-fhir-clients` (`/fhir`, `/ingest`),
-  `np-admin-clients` (`/admin`), `patient-portal-clients` (`/patient-portal`).
-- The `/patient-portal` channel is **GET-only** — a portal credential can never
-  write FHIR or reach the `/fhir` channel.
-- The patient-portal mediator pins every `/summary` request to exactly one
-  golden UID from the verified `X-Patient-Token` — a correctly authenticated
-  portal can still only read the patient who logged in
-  (`patient-portal-mediator/src/middleware/patientContext.js`).
+- **OpenHIM passwords.** The mediators log in as the dedicated user `mediators@openhim.local`, whose role allows only mediator registration, heartbeats and channel updates. The root password is used only by operators and the onboarding script. OpenHIM keeps separate password records for API login and for the token login the mediators use; change a password in the Console, which updates both.
+- **Key rotation.** OpenHIM caches the realm JWKS and refetches it on an unknown `kid`, so a Keycloak key rotation needs no restart.
+- **Replay cache.** The DPoP `jti` cache is in-process. Run one OpenHIM Core instance, or move the cache to a shared store before scaling out.
 
-### 1.3 Facility identity / anti-spoofing
+## Facility Enforcement
 
-`X-OpenHIM-ClientID` is set by OpenHIM after auth and stripped from any inbound
-copy — not forgeable. It is the facility's NHFR code. The write mediator stamps
-`sourceId.facility` (JeMPI) and the `source-facility` `meta.tag` from **who
-authenticated**, never from the payload's `managingOrganization`
-(`mediator/src/providers/jempiProvider.js` `resolveFacility()`; `DEMO.md` §8).
-`fhir-intake-mediator` likewise forwards only the trusted clientID and ignores
-inbound `X-NHFR-ID` / `organization_id`.
+The caller's facility is the verified token's client, which is the facility's NHFR code. Values in the payload or in headers never override it. "Facility rules enforced on every write" lists the rules, enforced by HAPI FHIR for every resource and every Bundle entry, and by the identity mediator for Patients.
 
-### 1.4 Network isolation
+**Facility rules enforced on every write**
 
-- `hapi-db` (5432), `mongo-db` (27017), every mediator port: **not published**.
-- `keycloak` (8083), `openhim-core:5001`, `fhir` (8081): bound to
-  `127.0.0.1` only.
-- HAPI has **no auth of its own** — its safety is entirely the network isolation
-  + the loopback bind. The Tester UI is unauthenticated read/write
-  (`docker-compose.yml` comment: "REVERT after the demo").
+| Element | Rule |
+| --- | --- |
+| Encounter identifier | An identifier under `http://nhfr.digitalhealth.gov.np/<NHFR>` must name the caller's own NHFR code; any other code is refused with `403` (`evidence/40`) |
+| `Encounter.serviceProvider` | Set to the caller's Organization on create |
+| `Patient.managingOrganization` | Set to the first registering facility; later registrations from other facilities do not change it |
+| Hospital MRN | Stored under the caller's facility-scoped system `http://mohp.gov.np/fhir/NamingSystem/hospital-mrn/<NHFR>` with type `v2-0203#MR`; an MRN sent with the bare system `…/hospital-mrn` is scoped to the caller; another facility's MRN system is refused with `403` (`evidence/37`) |
+| `meta.tag` `source-facility` | Set to the caller on create and never changed |
+| Update | Only the facility in the stored resource's `source-facility` tag may update it; otherwise `403` (`evidence/39`) |
+| Patient | Written only by the identity mediator; a Patient write reaching HAPI from any other client is refused with `403`. Other facilities' MRNs are kept, never removed. |
+| Organization, Practitioner | Not writable by facilities (no scope); written by the operators' onboarding client |
 
-### 1.5 Transport
-
-- VPS `vps` profile: Caddy terminates real Let's Encrypt TLS on `:443`.
-- OpenHIM `:5000` / `:8080`: container **self-signed** certs (clients use `-k`).
-- JeMPI `:50000`: **plain HTTP, no auth** — WireGuard provides transport
-  security in Option B; Option A crosses the internet in clear (test data only).
-
-### 1.6 Secrets handling in the repo
-
-- `.env`, `*.pem`, `keycloak/keys/`, `*.db` are gitignored.
-- `openhim-config/realm-public.pem` is a **public** key — safe to expose.
-- Hospital **private** keys land in `keycloak/keys/<nhfr>.key.pem`; the docs say
-  to hand off and delete the local copy (`keycloak/SETUP.md` §6).
-- IRREVERSIBLE merges (`admin-mediator`) are routed through OpenHIM specifically
-  so every merge is in the transaction log (`admin-mediator/src/openhim.js`
-  comment).
-
-### 1.7 Input validation
-
-- `fhir-intake-mediator`: strict zod schema on the raw CDRS row
-  (`src/validators/cdrsEncounter.js`) — required fields, `sex` enum, real
-  calendar dates, `imis_id` 9-digit non-zero, `phone_number` 10-digit; sentinel
-  strings (`""`, `"None"`) rejected. Content-Type strictly classified
-  (`src/validators/contentType.js`). Unsupported FHIR resource / Bundle type →
-  `400`.
-- `mediator`: DocumentReference `contentType` allowlist regex; resource-type
-  allowlist on GET.
-- `admin-mediator`: all SQL is parameterised (`reviewRepo.js`); the one
-  non-parameterised identifier (`CREATE DATABASE`) comes from validated config.
-- Health ID: Damm check digit rejects typos client-side without a DB call.
-
----
-
-## 2. Shipped default credentials — CHANGE THESE
-
-| Credential | Default | File | Exposure |
-|---|---|---|---|
-| OpenHIM root | `root@openhim.org` / `openhim-password` | first boot | Console + Core API; public via `console.`/`api.<DOMAIN>` in `vps` mode |
-| Keycloak bootstrap admin | `admin` / `admin` | `docker-compose.yml` `KC_BOOTSTRAP_ADMIN_*` | admin console; public via `keycloak.<DOMAIN>` in `vps` mode |
-| HAPI Postgres | `admin` / `admin` | `docker-compose.yml`, `hapi-config/application.yaml` | internal only, but shared with `admin_review` |
-| Keycloak demo user | `demo` / `demo123` | `setup.sh` / `realm-export.json` | password-grant token |
-| Portal shared secret | `change-me-same-as-bff-SESSION_JWT_SECRET` | `patient-portal-mediator/.env.example` | patient-token forgery if left as-is |
-| `admin-mediator/.env.example` | `OPENHIM_PASSWORD=admin` (non-blank!) | `.env.example` | must be overwritten with the real root pw |
-
-`SETUP-WINDOWS.md` §10c: change `KC_BOOTSTRAP_ADMIN_PASSWORD` and the OpenHIM
-root password **before the first public start** in `vps` mode.
-
----
-
-## 3. Recommended production hardening (NOT implemented)
-
-| Area | Recommendation |
-|---|---|
-| Keycloak store | Run `KC_DB: postgres`, drop `--import-realm` / `start-dev` — H2 + `start-dev` is testing-grade; `down` wipes it (`SETUP-WINDOWS.md` §10j) |
-| OpenHIM TLS | Replace the self-signed transaction/API certs; set `OPENHIM_TRUST_SELF_SIGNED=false` in every mediator once Caddy fronts the API |
-| JeMPI transport | Move to the Keycloak-protected `:50001` endpoint (`FHIR_MEDIATOR_IMPLEMENTATION.md` §9); keep WireGuard, restrict `:50000` to the OpenHIM host IP on the JeMPI firewall |
-| HAPI | Put HAPI behind OpenHIM/auth or keep it strictly loopback + firewalled; disable / lock down the Tester UI (`ports` comment already flags this); consider turning on NP Core validation once mediators emit conformant resources |
-| DB credentials | Unique strong passwords for `hapi-db` and `mongo-db`; separate DB user for `admin_review` with least privilege (currently reuses HAPI's `admin` superuser) |
-| Mediator runtime | `NODE_ENV=production`, `CMD npm start` (no `node --watch`, no source bind mount) |
-| RNG for Health ID | `crypto.randomInt` instead of `Math.random()` (`healthId.js`) if unpredictability matters |
-| Secrets at rest | `chmod 600` on all `*/.env` (docs 04/05 already do); consider a secrets manager / Docker secrets |
-| Rate limiting / WAF | none today — add at Caddy or in front |
-| Audit of admin merges | already in the OpenHIM tx log; consider retention + off-box shipping |
-| Firewall | The `ufw` rules in doc 05 are the load-bearing control for `5000/8080/9000` in `vps` mode — verify them explicitly after every deploy |
-| SSH | key-only, no root login (doc 04 §8) |
-| Backups | encrypted, off-box (doc 21) |
-
----
-
-## 4. Trust-boundary summary
-
-```mermaid
-flowchart LR
-    subgraph untrusted["Untrusted"]
-      C["clients / internet"]
-    end
-    subgraph edge["Edge (VPS)"]
-      CADDY["Caddy TLS + ufw"]
-    end
-    subgraph authz["Auth boundary"]
-      HIM["OpenHIM: JWT verify, sub→Client, role/channel, X-OpenHIM-ClientID"]
-    end
-    subgraph internal["Internal Docker network 'openhim' (no host ports)"]
-      MEDS["mediators (trust OpenHIM only)"]
-      HAPI["HAPI (no auth, loopback+isolation)"]
-      DBS["Postgres / Mongo (no host ports)"]
-    end
-    subgraph external["External, HTTP (WireGuard or public)"]
-      JEMPI["JeMPI :50000"]
-    end
-    C --> CADDY --> HIM --> MEDS --> HAPI --> DBS
-    MEDS --> JEMPI
-```
+The caller's Organization is the single HAPI Organization with identifier `http://nhfr.digitalhealth.gov.np|<NHFR>`. If none or more than one exists, the write is refused with `422`.

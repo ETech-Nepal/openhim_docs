@@ -1,300 +1,204 @@
----
-title: 'Nepal Health ID (HID) — Generation & Resolution Flow'
-subtitle: 'How the HID is minted, how JeMPI resolves it, and what happens on dedup, re-registration, read-back and merge'
-date: 2026-08-28
----
+# Nepal Health ID: Generation and Identity Resolution
 
-# Nepal Health ID (HID) — Generation & Resolution Flow
+## Introduction
 
-## 1. The two identifiers
+### Purpose
 
-Every patient carries **two** identifiers, mapped 1:1:
+This specification defines the Nepal Health ID used by the Patient Record System (PRS): its format, check-digit algorithm, generation and validation, its relationship to the Master Patient Index (MPI) golden record, the matching rules that decide whether two submissions are the same person, and the effect of a duplicate merge. It addresses the ToR milestone "Health ID Algorithm and Matching Rules Design", whose acceptance criterion is a Health ID design specification.
 
-| Identifier                  | System URI                                              | Made by                                                             | Role                                                                       |
-| --------------------------- | ------------------------------------------------------- | ------------------------------------------------------------------- | -------------------------------------------------------------------------- |
-| **Nepal Health ID** ("HID") | `http://mohp.gov.np/fhir/NamingSystem/nepal-health-id`  | the mediator — `mediator/src/fhir/healthId.js` `generateHealthId()` | human-facing lifetime number; also the key for the HAPI conditional upsert |
-| **JeMPI golden UID**        | `http://mohp.gov.np/fhir/NamingSystem/jempi-golden-uid` | JeMPI — returned by `POST /crRegister`                              | machine-side cross-source dedup key (a Dgraph hex id, e.g. `0x51`)         |
+### Basis
 
-> **The mediator mints the HID; JeMPI only stores it** (as the golden record's
-> `auxId`) so it round-trips on re-registration. The 1:1 mapping is maintained by
-> the mediator, not enforced by either store.
-> Source: `mediator/src/fhir/healthId.js` header, `DEMO.md` "Health ID".
+The specification describes the behaviour of the identity mediator after the restructure of October 2026. The algorithm is implemented in `services/identity-mediator/src/patient/healthId.ts`, the Health ID register in `services/identity-mediator/src/db/healthIds.ts`, and identity resolution in `services/identity-mediator/src/patient/register.ts` (repository `openhie`; release commit to be confirmed). Earlier documents in `openhim_docs` describe a superseded 10-digit format and older identifier systems; this specification supersedes them.
 
-## 2. HID format & check digit
+## Identifiers
 
-Source: `mediator/src/fhir/healthId.js`.
+Every registered person carries two platform identifiers, kept one-to-one.
 
-- **2 random series letters** (`randomSeries()`, A–Z) + **6 random digits**
-  (`randomDigits()`) = the 8-char body, then
-- **+1 Damm check digit** (`dammCheck()` — a 10×10 totally anti-symmetric
-  quasigroup table), computed over the body with letters mapped to two decimal
-  digits each (`encodeHealthIdBody()`: `A`→`00` … `Z`→`25`). Visible format
-  **`LLDDDDDDC`**, total length **9** characters.
-- Encodes **nothing** about the patient — no DOB, gender, or facility.
-- Validation: `isValidHealthId(v)` accepts either the new format
-  (`^[A-Z]{2}\d{7}$` and Damm-valid over the letter-encoded body) or a
-  **legacy** 11-digit all-numeric HID (`^\d{11}$`, `dammValid(v)` over all 11
-  digits) — old IDs already issued keep validating.
-- **Damm over Luhn**: Damm catches every single-digit error _and_ every adjacent
-  transposition (`07`↔`70`, twin-digit swaps) with one table — Luhn misses
-  twin-digit swaps. A mistyped HID is rejected client-side with no DB lookup.
+**Platform patient identifiers**
 
-## 3. Where it happens
+| Identifier | FHIR system | Created by | Role |
+| --- | --- | --- | --- |
+| Nepal Health ID | `http://fhir.digitalhealth.gov.np/core/NamingSystem/nepal-health-id` | Identity mediator (`health_ids` register) | Human-facing lifetime number; key for the Patient in HAPI |
+| JeMPI golden UID | `http://mohp.gov.np/fhir/NamingSystem/jempi-golden-uid` | JeMPI (`/crRegister` response) | Machine-side identity key, for example `0x218` |
 
-Trigger: any Patient write — `POST /fhir/Patient` or a `transaction`/`batch`
-Bundle with Patient entries — through OpenHIM.
+The identity mediator is the only issuer of Health IDs. It keeps every ID it has issued in its `health_ids` table, and JeMPI stores the ID as the golden record's `auxId`, so that it is returned when the same person is registered again. The one-to-one mapping is a database constraint: `health_id` is the primary key and `golden_uid` is unique. Every Patient write in the platform goes through the identity mediator; HAPI FHIR refuses Patient writes from any other client, so JeMPI, the register and HAPI cannot drift apart. Client-supplied values for either identifier are discarded. A Health ID sent by a client is checked: it must be one the register issued (`422` otherwise), it must belong to the person JeMPI matches (`409` otherwise), and a retired one is refused with `409` naming its replacement.
 
-| Component                                                                | File                                                                   |
-| ------------------------------------------------------------------------ | ---------------------------------------------------------------------- |
-| route + auth + `X-OpenHIM-ClientID`                                      | OpenHIM Core (`docker-compose.yml` `authentication_*`)                 |
-| handler                                                                  | `mediator/src/handlers/patient.js` / `mediator/src/handlers/bundle.js` |
-| identity resolution (mint/reuse HID, golden UID, provenance, read-merge) | `mediator/src/fhir/patientIdentity.js` `resolvePatientIdentity()`      |
-| HID generation + validation                                              | `mediator/src/fhir/healthId.js`                                        |
-| JeMPI calls + FHIR→JeMPI mapping                                         | `mediator/src/providers/jempiProvider.js`                              |
-| HAPI I/O (conditional update, searches)                                  | `mediator/src/fhir/hapiClient.js`                                      |
-| `meta.tag` provenance                                                    | `mediator/src/fhir/provenance.js`                                      |
+**FHIR representation of the Health ID**
 
----
+| Element | Value |
+| --- | --- |
+| `use` | `official` |
+| `type.coding` | `http://fhir.digitalhealth.gov.np/core/CodeSystem/np-core-identifier-type`, code `health-id`, display `Nepal Health ID` |
+| `system` | `http://fhir.digitalhealth.gov.np/core/NamingSystem/nepal-health-id` |
+| `value` | The Health ID, for example `FH9634402` |
 
-## 4. Master flow — generation & JeMPI resolution
+## Health ID Format and Algorithm
 
-```mermaid
-flowchart TD
- A["POST Patient via OpenHIM. JWT verified, sub mapped to Client, X-OpenHIM-ClientID injected"] --> B{"Patient body already carries a nepal-health-id identifier that passes isValidHealthId"}
- B -- yes --> C["candidateHealthId equals that value"]
- B -- no --> D["mintUniqueHealthId: loop up to 5 times. generateHealthId equals randomSeries (2 letters) plus randomDigits (6 digits) plus dammCheck, format LLDDDDDDC. GET Patient by identifier nepal-health-id candidate. Accept the first candidate with NO match"]
- C --> E["JeMPI POST crRegister. demographicData: given, family, gender, dob YYYYMMDD, city, phone, nationalId. sourceId.facility equals resolveFacility of clientId. uniqueInteractionData.auxId equals candidateHealthId. candidateThreshold equals JEMPI_CANDIDATE_THRESHOLD 0.9"]
- D --> E
+### Format
 
- E --> F{"crRegister response"}
- F -- "body has goldenUID (new golden or probabilistic link)" --> G["linked equals that golden UID. POST crCandidates demographicData, read the golden stored auxId back"]
- F -- "200 with exists list, no UID (deterministic dup)" --> H["POST crCandidates, take the top golden uid plus its auxId"]
- F -- "HTTP 409 with exists list, no UID (deterministic dup)" --> H
- F -- "no UID, no exists" --> Z1["502 OperationOutcome, JeMPI register failed. NOTHING written to HAPI"]
- H -- "crCandidates still returns no golden UID" --> Z2["502, deterministic dup could not be resolved to a golden UID"]
+**Health ID format**
 
- G --> I{"golden stored auxId healthAux passes isValidHealthId"}
- H --> I
- I -- yes --> J["healthId equals healthAux. RETURNING person, reuse the HID JeMPI already holds for this golden record"]
- I -- no --> K["healthId equals candidateHealthId. BRAND-NEW person"]
+| Property | Value |
+| --- | --- |
+| Pattern | `LLDDDDDDC`: 2 uppercase letters, 6 digits, 1 check digit; regular expression `^[A-Z]{2}\d{7}$` |
+| Length | 9 characters |
+| Content | Random, from a cryptographically secure generator (`crypto.randomInt`); encodes no demographics, facility or date |
+| Capacity | 26 x 26 x 10^6 = 676,000,000 bodies (derived from the format) |
+| Legacy format | 11 digits (`^\d{11}$`) with a valid Damm check digit over all 11 digits; still accepted on input |
+| Example | `FH9634402` |
 
- J --> L["strip any existing nepal-health-id and jempi-golden-uid from the body. append jempi-golden-uid equals goldenUid. append nepal-health-id equals healthId. delete Patient.id"]
- K --> L
- L --> M["resolveFacility of clientId: FACILITY_REGISTRY_JSON entry, else clientId itself, else payload managingOrganization, else JEMPI_DEFAULT_FACILITY. stampProvenance: meta.tag jempi-interaction-uid if any, plus source-facility"]
- M --> N["GET Patient by identifier nepal-health-id healthId (read-before-merge). If a record exists, mergeIdentifiers: hospital-mrn unioned by system and value so prior facilities MRNs carry forward; every other system, the incoming body is authoritative, an existing value only backfills a system the body omits"]
- N --> O["PUT Patient by identifier nepal-health-id healthId (id stripped). HAPI creates with a fresh UUID if none matches, updates the single match in place, 412 if two match"]
- O --> P{"HAPI ok"}
- P -- no --> Z3["502, HAPI write failed with status. orchestration recorded"]
- P -- yes --> Q["OpenHIM envelope application json+openhim: HAPI Patient (opaque UUID id) plus full orchestration list. OpenHIM unwraps, returns to caller"]
-```
+### Check Digit
 
----
+The check digit is computed with the Damm algorithm, which uses a 10 x 10 totally anti-symmetric quasigroup table with a zero diagonal ("Damm operation table T (row = interim, column = digit)"). Before the calculation, each letter of the body is encoded as two decimal digits, `A=00` to `Z=25`. For example, the body `FH963440` is encoded as `0507963440`.
 
-## 5. Sequence view (the happy path)
+Calculation:
 
-```mermaid
-sequenceDiagram
- autonumber
- participant EMR as Hospital EMR
- participant HIM as OpenHIM Core
- participant MED as mediator
- participant HAPI as HAPI FHIR
- participant JEMPI as JeMPI
+1. Encode the 8-character body as 10 digits (two per letter, then the six digits).
+2. Set `interim = 0`. For each digit `d` in order, set `interim = T[interim][d]`.
+3. The check digit is the final `interim`.
 
- EMR->>HIM: POST /fhir/Patient (Bearer JWT)
- HIM->>HIM: verify RS256 vs realm-public.pem, iss/aud, sub to Client, match channel
- HIM->>MED: forward plus X-OpenHIM-ClientID NHFR
- Note over MED: no valid incoming HID, mint one
- loop up to 5 attempts
- MED->>MED: generateHealthId equals randomSeries plus randomDigits plus dammCheck
- MED->>HAPI: GET Patient identifier nepal-health-id candidate
- HAPI-->>MED: 0 results, accept candidate
- end
- MED->>JEMPI: POST crRegister (demographicData, sourceId.facility, auxId candidate)
- JEMPI-->>MED: linkInfo.goldenUID 0x51 plus interactionUID
- MED->>JEMPI: POST crCandidates (demographicData)
- JEMPI-->>MED: goldenRecords uid 0x51, uniqueGoldenRecordData.auxId candidate
- Note over MED: auxId equals candidate (new person), so healthId equals candidate
- MED->>MED: identifiers plus jempi-golden-uid 0x51 plus nepal-health-id candidate, delete id
- MED->>MED: meta.tag source-facility NHFR, jempi-interaction-uid interactionUID
- MED->>HAPI: GET Patient identifier nepal-health-id candidate (read-before-merge, none)
- MED->>HAPI: PUT Patient identifier nepal-health-id candidate (id stripped)
- HAPI-->>MED: 201 Patient id server-uuid, identifier golden-uid plus nepal-health-id
- MED-->>HIM: OpenHIM envelope plus orchestrations
- HIM-->>EMR: 201 Patient (unwrapped)
-```
+Validation repeats the calculation over the encoded body followed by the check digit; the Health ID is valid when the result is `0`.
 
----
+**Damm operation table T (row = interim, column = digit)**
 
-## 6. Re-registration of the SAME person (dedup → HID is REUSED)
+| T | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 0 | 0 | 3 | 1 | 7 | 5 | 9 | 8 | 6 | 4 | 2 |
+| 1 | 7 | 0 | 9 | 2 | 1 | 5 | 4 | 8 | 6 | 3 |
+| 2 | 4 | 2 | 0 | 6 | 8 | 7 | 1 | 3 | 5 | 9 |
+| 3 | 1 | 7 | 5 | 0 | 9 | 8 | 3 | 4 | 2 | 6 |
+| 4 | 6 | 1 | 2 | 3 | 0 | 4 | 5 | 9 | 7 | 8 |
+| 5 | 3 | 6 | 7 | 4 | 2 | 0 | 9 | 5 | 8 | 1 |
+| 6 | 5 | 8 | 6 | 9 | 7 | 2 | 0 | 1 | 3 | 4 |
+| 7 | 8 | 9 | 4 | 5 | 3 | 6 | 2 | 0 | 1 | 7 |
+| 8 | 9 | 4 | 3 | 8 | 6 | 1 | 7 | 2 | 0 | 5 |
+| 9 | 2 | 5 | 8 | 1 | 4 | 3 | 6 | 7 | 9 | 0 |
 
-Re-POST the same demographics (name + dob + phone + gender; optionally from a
-different hospital token).
+Reasons for choosing Damm, as recorded in the source design documents: over a digit string it detects every single-digit error and every adjacent transposition with one table, and a mistyped Health ID can be rejected without a database lookup.
 
-```mermaid
-sequenceDiagram
- autonumber
- participant EMR2 as Hospital B EMR
- participant MED as mediator
- participant JEMPI as JeMPI
- participant HAPI as HAPI
+> Note: These detection guarantees apply to the encoded digit string. A mistyped letter changes a two-digit pair in the encoding, which is not covered by the single-digit guarantee. The detection rate for letter errors has not been assessed in the supplied sources.
 
- EMR2->>MED: POST Patient with the same demographics and no HID in the body
- MED->>MED: mint a NEW candidate HID X as a provisional value
- MED->>JEMPI: POST crRegister with auxId X
- alt deterministic rule matches on name family dob phone gender or national_id
-  JEMPI-->>MED: HTTP 409 with an exists list and no goldenUID
-  MED->>JEMPI: POST crCandidates with demographicData
-  JEMPI-->>MED: goldenRecords uid 0x51 and uniqueGoldenRecordData auxId ORIGINAL_HID
- else probabilistic score at or above candidateThreshold
-  JEMPI-->>MED: linkInfo goldenUID 0x51
-  MED->>JEMPI: POST crCandidates returns the same golden 0x51 and auxId ORIGINAL_HID
- end
- Note over MED: healthAux equals ORIGINAL_HID and passes isValidHealthId so healthId equals ORIGINAL_HID and the minted X is discarded
- MED->>HAPI: GET Patient by identifier nepal-health-id ORIGINAL_HID which returns the existing record
- MED->>MED: mergeIdentifiers adds Hospital B hospital-mrn and keeps the rest
- MED->>HAPI: PUT Patient by identifier nepal-health-id ORIGINAL_HID updates in place with the same server UUID
- HAPI-->>MED: 200 Patient with the same UUID and identifiers 0x51 and ORIGINAL_HID
- MED-->>EMR2: 200 with the SAME id SAME nepal-health-id and SAME jempi-golden-uid and no duplicate
-```
+### Generation
 
-Key points:
+1. Draw 2 random letters (A to Z) and 6 random digits with `crypto.randomInt`.
+2. Append the Damm check digit.
+3. Reserve it: `INSERT INTO health_ids (health_id, status) VALUES (<candidate>, 'reserved') ON CONFLICT DO NOTHING`. If the ID already exists, repeat from step 1, up to 5 attempts.
+4. If all 5 attempts collide, allocation fails: the request is refused with `502`, and nothing is registered in JeMPI or written to HAPI. An unchecked Health ID is never issued.
 
-- The candidate HID minted on the second request is **provisional** — it is only
-  used as `auxId` on the `crRegister` call and is thrown away the moment
-  `crCandidates` returns the golden record's stored `auxId`
-  (`patientIdentity.js:33` — `healthId = isValidHealthId(link.healthAux) ?
-link.healthAux : candidateHealthId`).
-- `crCandidates` is a **consistent Dgraph read**, unlike a HAPI search that could
-  still be lagging — that is why the reused HID is resolved through JeMPI, not
-  through HAPI (`patientIdentity.js` comment; `providers/jempiProvider.js`
-  `lookupGolden()`).
-- The deterministic-dup (409 `exists`) path yields **no interaction UID** — JeMPI
-  does not persist an interaction for it — so `jempi-interaction-uid` may be
-  absent from `meta.tag` on that write (`provenance.js` comment).
+**Health ID register (`health_ids`, database `identity`)**
 
----
+| Column | Rule |
+| --- | --- |
+| `health_id` | Primary key: one ID can never go to two people |
+| `golden_uid` | Unique: one ID per JeMPI golden record |
+| `status` | `reserved` (registration in progress), `active`, `retired` |
+| `replaced_by` | On a retired ID, the survivor's ID after a merge |
+| `created_at` | Time of issue |
 
-## 7. What decides "same person" in JeMPI
+A reservation that is not used (the person already has a Health ID, or the registration fails) is released. Retired IDs stay in the table and are never reissued. Before go-live on a stack that already holds Patients, every Health ID already in HAPI is loaded into the register (`backfill-health-ids.js`).
 
-Applied on the JeMPI host from `jempi-config/config-reference-link-dp.json` (see
-`VPS-DEPLOYMENT.md` §6).
+> Note: With 676 million possible bodies, the chance that a new candidate collides grows with the registered population (about 4.5% per attempt at 30 million people). Regeneration absorbs this; the capacity should be reviewed if the population approaches a large fraction of the space.
 
-```mermaid
-flowchart TD
- R["crRegister demographicData"] --> DET{"Deterministic rule"}
- DET -- "eq national_id" --> LINK["link to that golden record (no score needed)"]
- DET -- "eq given_name AND family_name AND dob AND phone_number AND gender" --> LINK
- DET -- "no deterministic match" --> BLOCK["Probabilistic blocking (candidate retrieval): name+name, name+dob, family+dob, phone, national_id"]
- BLOCK --> SCORE["Fellegi-Sunter score over ALL demographic fields, using the config per-field m u weights"]
- SCORE --> THR{"score vs LINKER_MATCH_THRESHOLD T plus margin M (linker env, async Kafka path only)"}
- THR -- "score at or above T plus M" --> AUTOLINK["auto-link"]
- THR -- "T up to T plus M" --> HOLD1["auto-link plus ABOVE_THRESHOLD review notification"]
- THR -- "T minus M up to T" --> HOLD2["NOT linked, new golden record plus BELOW_THRESHOLD review"]
- THR -- "below T minus M" --> NEW["new golden record, no notification"]
-```
+### Verified Test Vectors
 
-> **On this deployment the write path uses `POST /crRegister`, which is a
-> synchronous _deterministic_ find-or-create.** It never runs the probabilistic
-> scorer and never emits a review notification, so JeMPI's own review queue is
-> permanently empty. The threshold band above only applies to JeMPI's async
-> Kafka path. Near-miss duplicates are found and resolved by the
-> **`admin-mediator`** instead (§9).
-> Source: `admin-mediator/README.md`, `jempi-config/README.md`.
+**Unit test vectors (`test/healthId.test.ts`)**
 
-`candidateThreshold` (the `mediator` env `JEMPI_CANDIDATE_THRESHOLD`, default
-`0.9`, sent on `crRegister`) is the confidence needed to link _synchronously_ to
-an existing golden record; below it, `crRegister` creates a new golden record.
+| Input | Expected |
+| --- | --- |
+| Encode `AA481242` | `0000481242` |
+| Encode `BZ000000` | `0125000000` |
+| Check digit of `AA481242` | `3`, so `AA4812423` is valid |
+| `AA4812424` | Invalid (wrong check digit) |
+| `Aa4812423`, `A14812423`, `AA481242` | Invalid (format) |
+| `1234567890` plus its Damm digit | Valid legacy Health ID |
 
----
+## Identity Resolution
 
-## 8. Read-back — the HID resolves without JeMPI
+For every Patient received through `POST /fhir/Patient`, a Patient entry in a `POST /fhir` Bundle, or a CDRS row on `/transform/cdrs`:
 
-```mermaid
-sequenceDiagram
- participant EMR as EMR
- participant HIM as OpenHIM
- participant MED as mediator searchHandler
- participant HAPI as HAPI
+1. **Scope MRNs.** An MRN on the shared `hospital-mrn` system is moved to the caller's system `…/hospital-mrn/<NHFR>` with type `MR`; another facility's MRN system is refused (`403`). The caller is the verified token's client.
+2. **Check a client-supplied Health ID** against the register, as described in "Identifiers".
+3. **Reserve a candidate Health ID** in the register ("Health ID Format and Algorithm").
+4. **Register with JeMPI.** `POST /crRegister` with `candidateThreshold: 0.9`, the demographics in "FHIR to JeMPI demographic mapping", and the candidate as `auxId`. JeMPI's demographics are updated with the incoming values. The response gives the golden record: new, linked probabilistically, or matched deterministically.
+5. **Bind the Health ID.** A golden record that already has an active Health ID keeps it, and the reservation is released (a returning person keeps the Health ID). A new golden record binds the reservation (`reserved` becomes `active`). If two hospitals register the same new person at the same moment, the unique `golden_uid` lets only one bind; the other reuses that ID.
+6. **Stamp the Patient** with `nepal-health-id`, `jempi-golden-uid` and the `source-facility` tag.
+7. **Store.** The existing Patient is read by Health ID; if the read fails, stop with `502`. An existing Patient keeps every other hospital's MRN and its first `managingOrganization`, and is written with `PUT Patient/<id>` and `If-Match` on the version read, so a concurrent change is answered `409` instead of being overwritten. A new person is created with `If-None-Exist` on the Health ID. The identity mediator writes with its own client token; the caller's token must carry `system/Patient.c` (new person) or `system/Patient.u` (existing person).
 
- EMR->>HIM: GET Patient by id, OR GET Patient identifier nepal-health-id HID
- HIM->>MED: forward
- MED->>HAPI: same GET, verbatim, query string preserved
- HAPI-->>MED: Patient or Bundle
- MED-->>EMR: OpenHIM envelope, one HAPI passthrough orchestration only, NO JeMPI call
-```
+**FHIR to JeMPI demographic mapping**
 
-At read time identity was already resolved at write time; the HID **is** the
-lookup key. `DEMO.md` §9: "Reads bypass JeMPI entirely; by read-time the Health
-ID _is_ the HAPI resource id [key]."
+| JeMPI field | FHIR source |
+| --- | --- |
+| `givenName`, `familyName` | `name` (official, else first) |
+| `gender` | `gender` |
+| `dob` | `birthDate` without dashes |
+| `phoneNumber` | First `telecom` of system `phone` |
+| `city` | `address[0].city` |
+| `nationalId` | National ID (`http://donidcr.gov.np`), else HIB insurance number (`http://hib.gov.np`) |
+| `sourceId.facility` | Authenticated client (NHFR code) |
 
-The **patient portal** resolves by golden UID instead:
-`GET /Patient?identifier=jempi-golden-uid|<gid>` returns _every_ linked Patient
-record, then the portal fans out and merges their encounters/reports/documents
-(`patient-portal-mediator/src/handlers/patientPortal.js`).
+**Failure behaviour**
 
----
+| Failure | Result |
+| --- | --- |
+| JeMPI unreachable or timed out | `502` OperationOutcome; nothing written to HAPI |
+| No golden UID returned | `502` `no goldenUid returned` |
+| No unique Health ID after 5 attempts | `502` `Could not allocate a unique Health ID after 5 attempts`; nothing registered or written |
+| Existing Patient cannot be read | `502`; nothing written |
+| Health ID in JeMPI registered to another person | `409`; nothing written |
+| Same new person registered concurrently and binding lost twice | `409`; resend |
+| Patient changed by a concurrent request | `409`; resend |
+| Client-supplied Health ID not issued by the register | `422` |
+| Client-supplied Health ID retired, or belonging to another person | `409`, naming the replacement or the matched Health ID |
+| HAPI write fails | `502` with the HAPI status |
 
-## 9. Effect of an admin merge on the HID
+## Matching Rules
 
-When the `admin-mediator` merges a confirmed duplicate pair
-(`admin-mediator/src/services/mergeService.js`):
+### Registration (JeMPI)
 
-```mermaid
-flowchart TD
- A["Admin picks survivorUid, loserUid is the other"] --> B["Read BOTH golden records auxId (their HIDs) FIRST. JeMPI deletes the losing golden the moment its last interaction leaves, and its auxId (HID) goes with it"]
- B --> C["JeMPI: POST relink, each of the loser interactions onto the survivor golden"]
- C --> D["When the loser last interaction leaves, JeMPI DELETES the losing golden"]
- D --> E["HAPI reconcile: move Encounter, Observation, DocumentReference from the loser Patient to the survivor Patient; copy the loser FOREIGN identifiers (other facilities MRNs) to the survivor; survivor.link add replaces loser, PUT survivor; loser.active false, loser.link add replaced-by survivor, PUT loser (KEPT, not deleted)"]
- E --> F["nepal-health-id and jempi-golden-uid are DELIBERATELY NOT copied to the survivor: copying the retired HID would make identifier nepal-health-id oldHID return two records and break the 1 to 1 HID to resource invariant the write path relies on"]
- F --> G["The retired (inactive) Patient is the ONLY thing left that resolves the old HID; replaced-by is the FHIR-standard forward to the survivor"]
-```
+A new submission joins an existing golden record without scoring when either deterministic rule holds:
 
-- **No split operation exists.** A wrong merge is effectively irreversible —
-  which is why the admin scorer is deliberately stricter than stock JeMPI
-  (exact-match on `dob`/`national_id`/`phone_number`, placeholder phone treated
-  as blank).
-- If JeMPI relinks but HAPI reconciliation fails, the task is `MERGE_PARTIAL` —
-  identity is already correct in JeMPI; retry (every HAPI step is idempotent).
+1. `eq(national_id)`
+2. `eq(given_name) and eq(family_name) and eq(dob) and eq(phone_number) and eq(gender)`
 
----
+Otherwise JeMPI links probabilistically when the best candidate scores at least 0.9 (`JEMPI_CANDIDATE_THRESHOLD`), or creates a new golden record. The rules and the m and u weights are in `jempi-config/config-reference-link-dp.json`.
 
-## 10. Failure map
+> Important: An exact name and phone match with no date of birth or national ID scores about 0.6 to 0.7, below 0.9, so each such visit creates a new golden record and a new Health ID. The duplicate review ("Reviewing Duplicate Patients") finds these pairs. Send the date of birth whenever the source has it.
 
-| Failure                                                | Where                       | Result                                                                     |
-| ------------------------------------------------------ | --------------------------- | -------------------------------------------------------------------------- |
-| JeMPI unreachable / timeout                            | `registerInteraction` catch | `502` OperationOutcome, **no HAPI write** — HID not persisted              |
-| `crRegister` returns no golden UID and no `exists`     | `resolvePatientIdentity`    | `502` `no goldenUid returned`                                              |
-| deterministic dup, `crCandidates` yields no golden UID | `jempiProvider`             | `502` `deterministic dup could not be resolved to a golden UID`            |
-| HID uniqueness search errors                           | `mintUniqueHealthId`        | candidate accepted anyway (the conditional `PUT` still 412s on a real dup) |
-| HAPI conditional update fails (412 / down)             | `patient.js` catch          | `502` with the HAPI status + a body slice; orchestration recorded          |
-| incoming `nepal-health-id` present but not Damm-valid  | `patientIdentity.js`        | ignored — a fresh HID is minted                                            |
+### Duplicate Review (Identity Mediator)
 
-Every downstream call — success or failure — is recorded as an **orchestration**
-on the OpenHIM transaction (`orch()` in `mediator/src/lib/orchestration.js`),
-visible in Console → Transactions.
+**Duplicate review scoring**
 
----
+| Aspect | Rule |
+| --- | --- |
+| Blocking | JeMPI `/customSearch/golden` with the configured blocking rule: given and family name, given name and date of birth, family name and date of birth, phone, or national ID |
+| Scoring | Fellegi-Sunter with the deployed JeMPI m and u weights; agreement adds `log2(m/u)`, disagreement adds `log2((1-m)/(1-u))`; normalised over compared fields |
+| Comparison | `dob`, `national_id`, `phone_number` exact; names, gender and city Jaro-Winkler (agreement at 0.92 or above) |
+| Missing values | Skipped, not scored as disagreement; placeholder phones count as missing |
+| Discriminating field | A pair must agree on at least one of `dob`, `national_id`, `phone_number` |
+| Bands | Below 0.65 not queued; 0.65 to below 0.75 `possible`; 0.75 and above `likely` |
+| Decision | Always human; nothing is merged automatically |
 
-## 11. Prove it (synthetic data)
+## Effect of a Merge on the Health ID
 
-```bash
-TOKEN=$(./keycloak/get-jwt-client-token.sh 3130400221)
-BODY='{"resourceType":"Patient","name":[{"family":"SHRESTHA","given":["KAMANA"]}],
-       "gender":"female","birthDate":"2001-06-25",
-       "telecom":[{"system":"phone","value":"9800000000"}],"address":[{"city":"Bharatpur"}]}'
+When an administrator merges two golden records:
 
-# first registration → new HID + new golden UID
-curl -k -sS -X POST https://localhost:5000/fhir/Patient \
-  -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/fhir+json' -d "$BODY" \
-  | jq '{id, identifier, tags: .meta.tag}'
+1. The review task is locked (`SELECT … FOR UPDATE NOWAIT`) for the whole merge, so no second merge or dismissal of the pair can run. Both Health IDs are read before any change, because JeMPI deletes the losing golden record when its last interaction leaves.
+2. JeMPI relinks each of the loser's interactions to the survivor.
+3. In HAPI, clinical records move to the surviving Patient; the loser's other-hospital MRNs are copied to it; the survivor gets `link: replaces`. Both Patients are written with `If-Match`.
+4. The losing Patient is kept with `active: false` and `link: replaced-by`. Its Health ID and golden UID are not copied to the survivor, so a search on the retired Health ID returns only the retired record, which forwards to the survivor. Clinical records are moved once more, so records written during the merge also reach the survivor.
+5. In the register, the loser's Health ID becomes `retired` with `replaced_by` set to the survivor's ID. It is never reissued, and a client that sends it is told the replacement.
+6. New clinical records that still name the retired Patient are rewritten to the survivor by HAPI before storage.
 
-# re-registration (any hospital token) → SAME HID + SAME golden UID, no duplicate
-TOKEN2=$(./keycloak/get-jwt-client-token.sh 3130400225)
-curl -k -sS -X POST https://localhost:5000/fhir/Patient \
-  -H "Authorization: Bearer $TOKEN2" -H 'Content-Type: application/fhir+json' -d "$BODY" \
-  | jq '{id, identifier}'
+The survivor keeps exactly one Health ID. No split operation exists; a wrong merge must be corrected by hand.
 
-# HID standalone (generator + Damm)
-docker exec mediator node -e "import('./src/fhir/healthId.js').then(m=>{const id=m.generateHealthId();console.log(id,'Damm-valid:',m.isValidHealthId(id))})"
-```
+## Verification
+
+**Verified Health ID outcomes**
+
+| Case | Result | Evidence |
+| --- | --- | --- |
+| New person | New golden record and Health ID `FH9634402` | 15, 27 |
+| Same visit re-sent | Same Patient and Health ID | 16 |
+| Same person at another hospital | Same golden record and Health ID; both MRNs kept | 18 |
+| Same national ID re-registered | Same Patient id and Health ID (`200`) | 35, 36 |
+| Merge | Loser's Health ID retired, survivor's Health ID kept | 54 |
